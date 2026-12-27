@@ -1,0 +1,218 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Default: Day (balanced warm light mode) */
+:root,
+[data-tone="day"] {
+  --paper: #F7F4EC;
+  --paper-soft: #EDE8DC;
+  --surface: #FFFFFF;
+  --surface-done: #FAF8F3;
+  --surface-locked: #F1ECE1;
+  --ink: #232030;
+  --ink-muted: #4E495F;
+  --border-strong: #B9B0A0;
+  --border-soft: #D6CFC1;
+  --border-key: #9E9585;
+  --track: #E3DDD0;
+  --card-border-w: 1.5px;
+  --focus-shadow: 4px;
+  --masc-filter: none;
+}
+
+/* Sun: High-contrast anti-glare mode for bright afternoon light */
+[data-tone="sun"] {
+  --paper: #FFFFFF;
+  --paper-soft: #EFEFF3;
+  --surface: #FFFFFF;
+  --surface-done: #F4F4F7;
+  --surface-locked: #ECECF1;
+  --ink: #0E0D14;
+  --ink-muted: #2B2738;
+  --border-strong: #0E0D14;
+  --border-soft: #545063;
+  --border-key: #0E0D14;
+  --track: #D8D8E2;
+  --card-border-w: 2px;
+  --focus-shadow: 5px;
+  --masc-filter: contrast(1.06);
+}
+
+/* Dim: Soft low-glare parchment for early-morning 3:30 AM rooms */
+[data-tone="dim"] {
+  --paper: #E5DCC9;
+  --paper-soft: #DBD0BA;
+  --surface: #EDE6D6;
+  --surface-done: #E2D9C6;
+  --surface-locked: #DDD3BE;
+  --ink: #231D16;
+  --ink-muted: #4B4135;
+  --border-strong: #8F826E;
+  --border-soft: #C4B7A0;
+  --border-key: #7A6E5C;
+  --track: #D3C8B2;
+  --card-border-w: 1.5px;
+  --focus-shadow: 4px;
+  --masc-filter: sepia(0.08) brightness(0.95);
+}
+
+@layer base {
+  html {
+    background-color: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    overflow-x: clip;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--paper);
+    color: var(--ink);
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.safe-x {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+
+.safe-b {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+/* Crisp, clearly visible structural borders driven by active reading tone */
+.card-frame {
+  background-color: var(--surface);
+  border: var(--card-border-w) solid var(--border-strong);
+}
+
+.card-focus {
+  border: 2px solid var(--ink);
+  box-shadow: 0 var(--focus-shadow) 0 var(--ink);
+}
+
+/* Tactile bordered buttons so every interactive control reads clearly */
+.btn-tactile {
+  border: var(--card-border-w) solid var(--border-key);
+  box-shadow: 0 2px 0 var(--border-key);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.btn-tactile:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--ink);
+  box-shadow: 0 3px 0 var(--ink);
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: 0 1px 0 var(--ink);
+}
+
+.btn-tactile-active {
+  border: 2px solid var(--ink);
+  box-shadow: 0 3px 0 var(--ink);
+}
+
+.btn-tactile-active:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 0 var(--ink);
+}
+
+.btn-tactile-active:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 var(--ink);
+}
+
+.mascot-tone {
+  filter: var(--masc-filter);
+}
+
+@keyframes check-pop {
+  0% {
+    transform: scale(0.84);
+  }
+  55% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes confetti-burst {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx), var(--ty)) scale(1);
+  }
+}
+
+@keyframes mascot-bob {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.animate-check-pop {
+  animation: check-pop 280ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-mascot-bob {
+  animation: mascot-bob 3.6s ease-in-out infinite;
+}
+
+.confetti-dot {
+  animation: confetti-burst 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.completed-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    rgba(255, 255, 255, 0.5) 5px,
+    rgba(255, 255, 255, 0.5) 9px
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-check-pop,
+  .animate-mascot-bob,
+  .confetti-dot {
+    animation: none !important;
+  }
+  .btn-tactile,
+  .btn-tactile:hover,
+  .btn-tactile:active,
+  .btn-tactile-active,
+  .btn-tactile-active:hover,
+  .btn-tactile-active:active {
+    transition: none !important;
+    transform: none !important;
+  }
+}
