@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CheckCircle2, RefreshCw, X } from 'lucide-react';
+import {
+  Check,
+  CheckCircle2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import {
   CASE_ORDER,
   CaseId,
   PrayerItemId,
+  RoutineBlock,
   TUITION_CASES,
   calculateDayGoals,
   formatFriendlyDate,
@@ -13,7 +22,10 @@ import {
   isBlockTimeComplete,
 } from './data/schedule';
 import {
+  BlockAdjustmentLog,
   DailyRecord,
+  buildCustomRoutineMeta,
+  cloneBlocksForCustomDay,
   loadDayRecord,
   loadDayRecordWithMeta,
   saveDayRecord,
@@ -38,6 +50,9 @@ import { DailyGoalsStrip } from './components/DailyGoalsStrip';
 import { DayRibbon } from './components/DayRibbon';
 import { TimetableList } from './components/TimetableList';
 import { ResetModal } from './components/ResetModal';
+import { AdjustBlockModal } from './components/AdjustBlockModal';
+import { CustomBlockModal } from './components/CustomBlockModal';
+import { DailyReportModal } from './components/DailyReportModal';
 import {
   AlertSetupStage,
   AlertsFlowControls,
@@ -125,6 +140,13 @@ export default function App() {
   recordRef.current = record;
 
   const [resetOpen, setResetOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [adjustingBlock, setAdjustingBlock] = useState<RoutineBlock | null>(
+    null
+  );
+  const [customModalOpen, setCustomModalOpen] = useState(false);
+  const [editingCustomBlock, setEditingCustomBlock] =
+    useState<RoutineBlock | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(
     null
   );
@@ -278,8 +300,15 @@ export default function App() {
     };
   }, []);
 
-  // Previewed routine drives what the user sees on screen
-  const previewCase = TUITION_CASES[record.previewSlotId];
+  // Previewed routine drives what the user sees on screen (standard slot OR Custom / Off-Day)
+  const isCustomMode = record.previewMode === 'custom';
+  const previewCase = useMemo(
+    () =>
+      isCustomMode
+        ? buildCustomRoutineMeta(record.customBlocks)
+        : TUITION_CASES[record.previewSlotId],
+    [isCustomMode, record.customBlocks, record.previewSlotId]
+  );
   const live = useMemo(
     () => getLiveScheduleState(previewCase.blocks, now),
     [previewCase.blocks, now]
@@ -443,11 +472,65 @@ export default function App() {
   }
 
   function handlePreviewSlot(slot: CaseId) {
-    if (slot === record.previewSlotId) return;
+    if (record.previewMode === slot && record.previewSlotId === slot) return;
     persist({
       ...record,
       previewSlotId: slot,
+      previewMode: slot,
     });
+  }
+
+  function handleEnterCustomMode() {
+    const baseBlocks =
+      record.customBlocks.length > 0
+        ? record.customBlocks
+        : cloneBlocksForCustomDay(TUITION_CASES[record.previewSlotId].blocks);
+    persist({
+      ...record,
+      previewMode: 'custom',
+      customBlocks: baseBlocks,
+    });
+  }
+
+  function handleResetCustomFromSlot() {
+    const freshBlocks = cloneBlocksForCustomDay(
+      TUITION_CASES[record.previewSlotId].blocks
+    );
+    persist({
+      ...record,
+      previewMode: 'custom',
+      customBlocks: freshBlocks,
+    });
+    showToast(
+      `Copied blocks from ${TUITION_CASES[record.previewSlotId].shortTime} into Custom / Off-Day.`
+    );
+  }
+
+  function handleSaveCustomBlock(block: RoutineBlock) {
+    const exists = record.customBlocks.some((b) => b.id === block.id);
+    const nextBlocks = exists
+      ? record.customBlocks.map((b) => (b.id === block.id ? block : b))
+      : [...record.customBlocks, block];
+    nextBlocks.sort((a, b) => a.startOffset - b.startOffset);
+    persist({
+      ...record,
+      previewMode: 'custom',
+      customBlocks: nextBlocks,
+    });
+    showToast(exists ? 'Custom block updated.' : 'Custom block added for today.');
+  }
+
+  function handleDeleteCustomBlock(blockId: string) {
+    const nextBlocks = record.customBlocks.filter((b) => b.id !== blockId);
+    const nextLogs = { ...record.blockLogs };
+    delete nextLogs[blockId];
+    persist({
+      ...record,
+      customBlocks: nextBlocks,
+      completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      blockLogs: nextLogs,
+    });
+    showToast('Custom block removed.');
   }
 
   function handleConfirmRoutine() {
@@ -461,12 +544,13 @@ export default function App() {
     // Reset previous block-end tracker so the newly confirmed routine starts fresh
     prevConfirmedBlockIdRef.current = null;
 
-    // Preserve completed ticks (completedBlockIds + completedPrayers) intact on switch
+    // Preserve completed ticks, logs & custom blocks intact on switch
     // Clear old scheduledNotificationIds optimistically until server returns the new batch
     const nextRecord: DailyRecord = {
       ...record,
       dateKey: todayKey,
       previewSlotId: targetSlot,
+      previewMode: targetSlot,
       confirmedSlotId: targetSlot,
       scheduledNotificationIds: [],
     };
@@ -540,6 +624,18 @@ export default function App() {
       ? record.completedBlockIds.filter((id) => id !== blockId)
       : [...record.completedBlockIds, blockId];
 
+    const nextLogs = { ...record.blockLogs };
+    if (wasDone) {
+      if (nextLogs[blockId]?.status === 'done') {
+        delete nextLogs[blockId];
+      }
+    } else {
+      nextLogs[blockId] = {
+        status: 'done',
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
     // Keep prayer checks cleanly in sync when toggling a block that holds prayers
     let nextPrayers = [...record.completedPrayers];
     if (block.goals.prayers && block.goals.prayers.length > 0) {
@@ -559,6 +655,48 @@ export default function App() {
       ...record,
       completedBlockIds: nextBlocks,
       completedPrayers: nextPrayers,
+      blockLogs: nextLogs,
+    });
+  }
+
+  function handleSaveAdjustment(blockId: string, log: BlockAdjustmentLog) {
+    const nextLogs = {
+      ...record.blockLogs,
+      [blockId]: log,
+    };
+    persist({
+      ...record,
+      completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      blockLogs: nextLogs,
+    });
+    showToast('Adjustment logged for today.');
+  }
+
+  function handleClearBlockLog(blockId: string) {
+    const nextLogs = { ...record.blockLogs };
+    delete nextLogs[blockId];
+    persist({
+      ...record,
+      completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      blockLogs: nextLogs,
+    });
+  }
+
+  function handleToggleMissed(blockId: string) {
+    const currentlyMissed = record.blockLogs[blockId]?.status === 'missed';
+    const nextLogs = { ...record.blockLogs };
+    if (currentlyMissed) {
+      delete nextLogs[blockId];
+    } else {
+      nextLogs[blockId] = {
+        status: 'missed',
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    persist({
+      ...record,
+      completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      blockLogs: nextLogs,
     });
   }
 
@@ -579,6 +717,7 @@ export default function App() {
       : [...record.completedPrayers, prayer];
 
     let nextBlocks = [...record.completedBlockIds];
+    const nextLogs = { ...record.blockLogs };
     if (
       ownerBlock &&
       ownerBlock.category === 'prayer' &&
@@ -589,8 +728,15 @@ export default function App() {
       );
       if (allOwnerPrayersDone && !nextBlocks.includes(ownerBlock.id)) {
         nextBlocks.push(ownerBlock.id);
+        nextLogs[ownerBlock.id] = {
+          status: 'done',
+          updatedAt: new Date().toISOString(),
+        };
       } else if (!allOwnerPrayersDone && nextBlocks.includes(ownerBlock.id)) {
         nextBlocks = nextBlocks.filter((id) => id !== ownerBlock.id);
+        if (nextLogs[ownerBlock.id]?.status === 'done') {
+          delete nextLogs[ownerBlock.id];
+        }
       }
     }
 
@@ -598,16 +744,26 @@ export default function App() {
       ...record,
       completedBlockIds: nextBlocks,
       completedPrayers: nextPrayers,
+      blockLogs: nextLogs,
     });
   }
 
-  function handleConfirmReset() {
+  function handleConfirmReset(wipeCustomBlocks: boolean) {
+    const shouldReturnToSlot = wipeCustomBlocks && record.previewMode === 'custom';
     persist({
       ...record,
       completedBlockIds: [],
       completedPrayers: [],
+      blockLogs: {},
+      customBlocks: wipeCustomBlocks ? [] : record.customBlocks,
+      previewMode: shouldReturnToSlot ? record.previewSlotId : record.previewMode,
     });
     setResetOpen(false);
+    showToast(
+      wipeCustomBlocks
+        ? 'Today’s logs and custom blocks cleared.'
+        : 'Today’s logs cleared.'
+    );
   }
 
   function handleJumpToBlock(blockId: string) {
@@ -622,15 +778,19 @@ export default function App() {
   }
 
   const hasAnyProgress =
-    record.completedBlockIds.length > 0 || record.completedPrayers.length > 0;
+    record.completedBlockIds.length > 0 ||
+    record.completedPrayers.length > 0 ||
+    Object.keys(record.blockLogs).length > 0 ||
+    record.customBlocks.length > 0;
   const friendlyDate = formatFriendlyDate(todayKey);
   const showDownloadBtn = !isInstalled && (isInstallable || isIOS);
   const showAlertsFlow = alertStage !== 'confirmed';
   const showActionRow = showDownloadBtn || showAlertsFlow || Boolean(alertNotice);
 
-  const isViewingConfirmed = record.confirmedSlotId === record.previewSlotId;
+  const isViewingConfirmed =
+    !isCustomMode && record.confirmedSlotId === record.previewSlotId;
   const hasConfirmedAnother =
-    record.confirmedSlotId !== null && !isViewingConfirmed;
+    !isCustomMode && record.confirmedSlotId !== null && !isViewingConfirmed;
 
   return (
     <div className="flex min-h-[100dvh] flex-col">
@@ -638,6 +798,7 @@ export default function App() {
         dateLabel={friendlyDate}
         tone={tone}
         onCycleTone={handleCycleTone}
+        onOpenReport={() => setReportOpen(true)}
         onOpenReset={() => setResetOpen(true)}
         hasAnyProgress={hasAnyProgress}
       />
@@ -672,7 +833,7 @@ export default function App() {
             </div>
           )}
 
-          {/* 1. Tuition Slot Picker (Preview vs. Confirmed Active Routine) */}
+          {/* 1. Tuition Slot Picker (Preview vs. Confirmed Active Routine + Custom / Off-Day) */}
           <section
             aria-label="Choose and confirm today's tuition timing"
             className="space-y-3"
@@ -689,11 +850,12 @@ export default function App() {
             <div
               role="group"
               aria-label="Tuition timing options"
-              className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+              className="grid grid-cols-2 gap-2.5 sm:grid-cols-5"
             >
               {CASE_ORDER.map((slotId) => {
                 const meta = TUITION_CASES[slotId];
-                const isPreviewing = record.previewSlotId === slotId;
+                const isPreviewing =
+                  !isCustomMode && record.previewSlotId === slotId;
                 const isConfirmed = record.confirmedSlotId === slotId;
                 return (
                   <button
@@ -701,14 +863,14 @@ export default function App() {
                     type="button"
                     aria-pressed={isPreviewing}
                     onClick={() => handlePreviewSlot(slotId)}
-                    className={`relative flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:px-4 ${
+                    className={`relative flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:px-3.5 ${
                       isPreviewing
                         ? 'btn-tactile-active bg-[#FFE7EE] text-[#232030]'
                         : 'btn-tactile bg-[var(--surface)] text-[var(--ink)] hover:brightness-[0.98]'
                     }`}
                   >
                     <div className="flex w-full items-center justify-between gap-1.5">
-                      <span className="font-display text-sm font-extrabold leading-tight whitespace-nowrap sm:text-base">
+                      <span className="font-display text-sm font-extrabold leading-tight whitespace-nowrap sm:text-[15px]">
                         {meta.shortTime}
                       </span>
                       {isConfirmed && (
@@ -732,51 +894,127 @@ export default function App() {
                   </button>
                 );
               })}
-            </div>
 
-            {/* Prominent Confirm / Switch Action Row */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              {isViewingConfirmed ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border-[1.5px] border-[#059669] bg-[#DDF6EC] px-4 py-2 font-display text-xs font-extrabold text-[#065F46] sm:text-[13px]"
-                >
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full bg-[#059669]"
+              {/* 5th option: Custom / Off-Day mode (day-only copy, master templates stay intact) */}
+              <button
+                type="button"
+                aria-pressed={isCustomMode}
+                onClick={handleEnterCustomMode}
+                className={`col-span-2 flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:col-span-1 sm:px-3.5 ${
+                  isCustomMode
+                    ? 'btn-tactile-active bg-[#FEF3C7] text-[#232030]'
+                    : 'btn-tactile bg-[var(--surface)] text-[var(--ink)] hover:brightness-[0.98]'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-1.5">
+                  <span className="font-display text-sm font-extrabold leading-tight whitespace-nowrap sm:text-[15px]">
+                    Custom
+                  </span>
+                  <SlidersHorizontal
+                    className="h-3.5 w-3.5 shrink-0 opacity-75"
                     aria-hidden="true"
                   />
-                  <span>✓ Active Routine · Notifications synced</span>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleConfirmRoutine}
-                  className="btn-tactile inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#059669] px-4 py-2.5 font-display text-xs font-extrabold text-white hover:brightness-[1.04] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:w-auto sm:px-5 sm:text-[13px]"
+                <span
+                  className={`w-full truncate text-[11px] font-semibold leading-tight ${
+                    isCustomMode
+                      ? 'text-[#92400E]'
+                      : 'text-[var(--ink-muted)]'
+                  }`}
                 >
-                  {hasConfirmedAnother ? (
-                    <>
-                      <RefreshCw className="h-4 w-4 shrink-0" />
-                      <span>Switch Routine to {previewCase.shortTime}</span>
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="h-4 w-4 shrink-0" />
-                      <span>Confirm This Routine for Today</span>
-                    </>
-                  )}
-                </button>
-              )}
-
-              {hasConfirmedAnother && record.confirmedSlotId && (
-                <span className="text-xs font-medium text-[var(--ink-muted)]">
-                  Previewing {previewCase.shortTime} · Currently synced to{' '}
-                  <strong className="font-bold text-[var(--ink)]">
-                    {TUITION_CASES[record.confirmedSlotId].shortTime}
-                  </strong>
+                  Off-Day plan
                 </span>
-              )}
+              </button>
             </div>
+
+            {/* Confirm / Switch Row (standard slots) OR Custom / Off-Day Toolbar */}
+            {isCustomMode ? (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border-[1.5px] border-[#D97706]/55 bg-[#FFF9EB] px-3.5 py-2.5 sm:px-4">
+                <div className="min-w-0 text-xs font-medium text-[#7C3E00]">
+                  <strong className="font-bold text-[#92400E]">
+                    Custom / Off-Day active
+                  </strong>{' '}
+                  — edits apply only to today.
+                  {record.confirmedSlotId && (
+                    <span>
+                      {' '}
+                      Push alerts stay synced to{' '}
+                      <strong className="font-bold">
+                        {TUITION_CASES[record.confirmedSlotId].shortTime}
+                      </strong>
+                      .
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCustomBlock(null);
+                      setCustomModalOpen(true);
+                    }}
+                    className="btn-tactile inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#059669] px-3 py-1.5 text-xs font-bold text-white cursor-pointer hover:bg-[#047857]"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add Block</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetCustomFromSlot}
+                    className="btn-tactile inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      Copy {TUITION_CASES[record.previewSlotId].shortTime}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                {isViewingConfirmed ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border-[1.5px] border-[#059669] bg-[#DDF6EC] px-4 py-2 font-display text-xs font-extrabold text-[#065F46] sm:text-[13px]"
+                  >
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full bg-[#059669]"
+                      aria-hidden="true"
+                    />
+                    <span>✓ Active Routine · Notifications synced</span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleConfirmRoutine}
+                    className="btn-tactile inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#059669] px-4 py-2.5 font-display text-xs font-extrabold text-white hover:brightness-[1.04] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:w-auto sm:px-5 sm:text-[13px]"
+                  >
+                    {hasConfirmedAnother ? (
+                      <>
+                        <RefreshCw className="h-4 w-4 shrink-0" />
+                        <span>Switch Routine to {previewCase.shortTime}</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>Confirm This Routine for Today</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                {hasConfirmedAnother && record.confirmedSlotId && (
+                  <span className="text-xs font-medium text-[var(--ink-muted)]">
+                    Previewing {previewCase.shortTime} · Currently synced to{' '}
+                    <strong className="font-bold text-[var(--ink)]">
+                      {TUITION_CASES[record.confirmedSlotId].shortTime}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
           </section>
 
           {/* 2. Dominant Anchor: Right Now Live Block + Mascot Buddy */}
@@ -805,15 +1043,24 @@ export default function App() {
           {/* 5. Bordered Timetable Checklist */}
           <TimetableList
             activeCase={previewCase}
+            isCustomMode={isCustomMode}
             routineSeconds={live.routineSeconds}
             activeBlockId={live.currentBlock?.id ?? null}
             nextBlockId={live.nextBlock?.id ?? null}
             secondsLeftInActive={live.secondsLeft}
             completedBlockIds={record.completedBlockIds}
             completedPrayers={record.completedPrayers}
+            blockLogs={record.blockLogs}
             highlightedBlockId={highlightedBlockId}
             onToggleBlock={handleToggleBlock}
             onTogglePrayer={handleTogglePrayer}
+            onOpenAdjust={(block) => setAdjustingBlock(block)}
+            onToggleMissed={handleToggleMissed}
+            onEditCustomBlock={(block) => {
+              setEditingCustomBlock(block);
+              setCustomModalOpen(true);
+            }}
+            onDeleteCustomBlock={handleDeleteCustomBlock}
           />
         </div>
       </main>
@@ -827,8 +1074,39 @@ export default function App() {
       <ResetModal
         open={resetOpen}
         dateLabel={friendlyDate}
+        hasCustomBlocks={record.customBlocks.length > 0}
         onCancel={() => setResetOpen(false)}
         onConfirm={handleConfirmReset}
+      />
+
+      <AdjustBlockModal
+        block={adjustingBlock}
+        existingLog={
+          adjustingBlock ? record.blockLogs[adjustingBlock.id] : undefined
+        }
+        onClose={() => setAdjustingBlock(null)}
+        onSave={handleSaveAdjustment}
+        onClear={handleClearBlockLog}
+      />
+
+      <CustomBlockModal
+        open={customModalOpen}
+        editingBlock={editingCustomBlock}
+        onClose={() => {
+          setCustomModalOpen(false);
+          setEditingCustomBlock(null);
+        }}
+        onSave={handleSaveCustomBlock}
+      />
+
+      <DailyReportModal
+        open={reportOpen}
+        dateKey={todayKey}
+        dateLabel={friendlyDate}
+        activeCase={previewCase}
+        completedBlockIds={record.completedBlockIds}
+        blockLogs={record.blockLogs}
+        onClose={() => setReportOpen(false)}
       />
 
       {toastMessage && (

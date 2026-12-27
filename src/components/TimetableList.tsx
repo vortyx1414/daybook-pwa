@@ -1,28 +1,43 @@
 import { CSSProperties, useState } from 'react';
-import { Check, Lock } from 'lucide-react';
+import {
+  Check,
+  Lock,
+  Pencil,
+  PencilLine,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import {
   CATEGORY_META,
   CategoryId,
   PRAYER_LABELS,
   PrayerItemId,
+  RoutineBlock,
   TuitionCaseMeta,
   formatCountdown,
   formatDuration,
   formatTime12,
   getBlockTimeStatus,
 } from '../data/schedule';
+import { BlockAdjustmentLog } from '../lib/storage';
 
 interface TimetableListProps {
   activeCase: TuitionCaseMeta;
+  isCustomMode: boolean;
   routineSeconds: number;
   activeBlockId: string | null;
   nextBlockId: string | null;
   secondsLeftInActive: number;
   completedBlockIds: string[];
   completedPrayers: PrayerItemId[];
+  blockLogs: Record<string, BlockAdjustmentLog>;
   highlightedBlockId: string | null;
   onToggleBlock: (blockId: string) => void;
   onTogglePrayer: (prayer: PrayerItemId) => void;
+  onOpenAdjust: (block: RoutineBlock) => void;
+  onToggleMissed: (blockId: string) => void;
+  onEditCustomBlock: (block: RoutineBlock) => void;
+  onDeleteCustomBlock: (blockId: string) => void;
 }
 
 const CONFETTI_VECTORS = [
@@ -53,15 +68,21 @@ const SECTION_LABELS: Record<
 
 export function TimetableList({
   activeCase,
+  isCustomMode,
   routineSeconds,
   activeBlockId,
   nextBlockId,
   secondsLeftInActive,
   completedBlockIds,
   completedPrayers,
+  blockLogs,
   highlightedBlockId,
   onToggleBlock,
   onTogglePrayer,
+  onOpenAdjust,
+  onToggleMissed,
+  onEditCustomBlock,
+  onDeleteCustomBlock,
 }: TimetableListProps) {
   const [burstBlockId, setBurstBlockId] = useState<string | null>(null);
 
@@ -129,7 +150,7 @@ export function TimetableList({
               </div>
 
               {/* Case A natural transition buffer row */}
-              {sectionKey === 'day' && activeCase.id === 'caseA' && (
+              {sectionKey === 'day' && !isCustomMode && activeCase.id === 'caseA' && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-done)] px-3.5 py-2 text-xs font-medium text-[var(--ink-muted)] sm:px-5">
                   <span className="font-mono font-semibold text-[var(--ink)] tabular-nums">
                     09:30 AM – 10:00 AM
@@ -142,7 +163,14 @@ export function TimetableList({
               <div className="divide-y divide-[var(--border-soft)]">
                 {rows.map((block) => {
                   const cat = CATEGORY_META[block.category as CategoryId];
-                  const isDone = completedBlockIds.includes(block.id);
+                  const log = blockLogs[block.id];
+                  const isAdjusted = log?.status === 'adjusted';
+                  const isMissed = log?.status === 'missed';
+                  const isDone =
+                    !isAdjusted &&
+                    !isMissed &&
+                    (completedBlockIds.includes(block.id) ||
+                      log?.status === 'done');
                   const timeStatus = getBlockTimeStatus(block, routineSeconds);
                   const isUnlocked = timeStatus === 'completed_time';
                   const canToggleBlock = isUnlocked || isDone;
@@ -154,6 +182,16 @@ export function TimetableList({
                   const rowInk = isActive ? '#232030' : 'var(--ink)';
                   const rowMuted = isActive ? '#3C374A' : 'var(--ink-muted)';
 
+                  const rowBg = isActive
+                    ? cat.softBg
+                    : isDone
+                      ? 'var(--surface-done)'
+                      : isAdjusted
+                        ? '#FFF9EB'
+                        : isMissed
+                          ? '#FFF4F6'
+                          : 'var(--surface)';
+
                   return (
                     <div
                       key={block.id}
@@ -162,15 +200,11 @@ export function TimetableList({
                         isHighlighted
                           ? 'ring-2 ring-inset ring-[var(--ink)]'
                           : isActive
-                          ? 'ring-2 ring-inset ring-[#232030]'
-                          : ''
+                            ? 'ring-2 ring-inset ring-[#232030]'
+                            : ''
                       }`}
                       style={{
-                        backgroundColor: isActive
-                          ? cat.softBg
-                          : isDone
-                          ? 'var(--surface-done)'
-                          : 'var(--surface)',
+                        backgroundColor: rowBg,
                       }}
                     >
                       <div className="flex items-start gap-2.5 sm:items-center sm:gap-4">
@@ -308,12 +342,12 @@ export function TimetableList({
 
                             <h4
                               className={`font-display mt-0.5 text-[15px] font-bold leading-snug break-words sm:text-base ${
-                                isDone
-                                  ? 'line-through decoration-[var(--ink)]/55'
+                                isDone || isMissed
+                                  ? 'line-through decoration-[var(--ink)]/45'
                                   : ''
                               }`}
                               style={{
-                                color: isDone ? rowMuted : rowInk,
+                                color: isDone || isMissed ? rowMuted : rowInk,
                               }}
                             >
                               {block.title}
@@ -327,6 +361,110 @@ export function TimetableList({
                                 {block.note}
                               </p>
                             )}
+
+                            {/* Inline Adjusted Deviation Summary */}
+                            {isAdjusted && log && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenAdjust(block)}
+                                className="mt-1.5 flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#D97706]/45 bg-[#FFF1D4] px-2.5 py-1 text-left text-[11px] font-semibold text-[#92400E] cursor-pointer hover:border-[#D97706]"
+                              >
+                                <span>
+                                  Actual:{' '}
+                                  <span className="font-mono tabular-nums">
+                                    {formatTime12(log.actualStart || block.start)}–
+                                    {formatTime12(log.actualEnd || block.end)}
+                                  </span>
+                                  {log.actualTitle ? ` · ${log.actualTitle}` : ''}
+                                </span>
+                                {log.durationShiftMins ? (
+                                  <span className="font-mono font-bold tabular-nums">
+                                    ({log.durationShiftMins > 0 ? `+${formatDuration(log.durationShiftMins)}` : `−${formatDuration(Math.abs(log.durationShiftMins))}`})
+                                  </span>
+                                ) : null}
+                                {log.note && (
+                                  <span className="font-medium text-[#7C3E00]">
+                                    “{log.note}”
+                                  </span>
+                                )}
+                              </button>
+                            )}
+
+                            {/* Quick per-block status actions + optional Custom edit/delete */}
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={!canToggleBlock}
+                                onClick={() => handleCheck(block.id, canToggleBlock)}
+                                title={
+                                  canToggleBlock
+                                    ? `Mark "${block.title}" Done`
+                                    : `Unlocks at ${formatTime12(block.end)}`
+                                }
+                                aria-pressed={isDone}
+                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                                  isDone
+                                    ? 'border-[#047857] bg-[#047857] text-white cursor-pointer'
+                                    : canToggleBlock
+                                      ? 'border-[var(--border-strong)] bg-white text-[var(--ink)] cursor-pointer hover:border-[#047857] hover:text-[#047857]'
+                                      : 'border-[var(--border-soft)] bg-[var(--surface-locked)] text-[var(--ink-muted)] cursor-not-allowed'
+                                }`}
+                              >
+                                <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden="true" />
+                                <span>Done</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => onOpenAdjust(block)}
+                                aria-pressed={isAdjusted}
+                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  isAdjusted
+                                    ? 'border-[#B45309] bg-[#D97706] text-white'
+                                    : 'border-[var(--border-strong)] bg-white text-[var(--ink)] hover:border-[#D97706] hover:text-[#92400E]'
+                                }`}
+                              >
+                                <PencilLine className="h-3 w-3" aria-hidden="true" />
+                                <span>Adjusted</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => onToggleMissed(block.id)}
+                                aria-pressed={isMissed}
+                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                  isMissed
+                                    ? 'border-[#9F1239] bg-[#BE123C] text-white'
+                                    : 'border-[var(--border-strong)] bg-white text-[var(--ink)] hover:border-[#BE123C] hover:text-[#9F1239]'
+                                }`}
+                              >
+                                <XCircle className="h-3 w-3" aria-hidden="true" />
+                                <span>Missed</span>
+                              </button>
+
+                              {isCustomMode && (
+                                <div className="ml-auto flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => onEditCustomBlock(block)}
+                                    aria-label={`Edit custom block ${block.title}`}
+                                    title="Edit block"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-white text-[var(--ink-muted)] cursor-pointer hover:border-[var(--ink)] hover:text-[var(--ink)]"
+                                  >
+                                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteCustomBlock(block.id)}
+                                    aria-label={`Delete custom block ${block.title}`}
+                                    title="Delete block"
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-white text-[#9F1239] cursor-pointer hover:border-[#BE123C] hover:bg-[#FFE7EE]"
+                                  >
+                                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </div>
 
                           {/* Touch-friendly individual prayer checkboxes */}

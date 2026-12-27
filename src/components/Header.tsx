@@ -1,4 +1,4 @@
-import { Eye, MoonStar, RotateCcw, Sun } from 'lucide-react';
+import { ClipboardList, Eye, MoonStar, RotateCcw, Sun } from 'lucide-react';
 
 export type ReadingTone = 'day' | 'sun' | 'dim';
 
@@ -6,6 +6,7 @@ interface HeaderProps {
   dateLabel: string;
   tone: ReadingTone;
   onCycleTone: () => void;
+  onOpenReport: () => void;
   onOpenReset: () => void;
   hasAnyProgress: boolean;
 }
@@ -35,6 +36,7 @@ export function Header({
   dateLabel,
   tone,
   onCycleTone,
+  onOpenReport,
   onOpenReset,
   hasAnyProgress,
 }: HeaderProps) {
@@ -52,23 +54,36 @@ export function Header({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={onOpenReport}
+            title="Open Daily Report (Planned vs Actual)"
+            aria-label="Open Daily Report"
+            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px] sm:px-3.5"
+          >
+            <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Daily Report</span>
+            <span className="sm:hidden">Report</span>
+          </button>
+
           <button
             type="button"
             onClick={onCycleTone}
             title={title}
             aria-label={title}
-            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px]"
+            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px] sm:px-3"
           >
             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{label}</span>
+            <span className="hidden sm:inline">{label}</span>
           </button>
 
           <button
             type="button"
             onClick={onOpenReset}
             disabled={!hasAnyProgress}
-            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px] sm:gap-2 sm:px-3.5"
+            aria-label="Reset Day"
+            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px] sm:gap-2 sm:px-3.5"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">Reset Day</span>
