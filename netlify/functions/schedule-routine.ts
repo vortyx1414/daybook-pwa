@@ -411,9 +411,11 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         continue;
       }
 
-      const data = (await res.json()) as { id?: unknown };
+      const data = (await res.json()) as { id?: unknown; errors?: unknown };
       if (typeof data.id === 'string' && data.id.trim()) {
         scheduledIds.push(data.id.trim());
+      } else {
+        console.error('[schedule-routine] Not created:', block.id, JSON.stringify(data.errors));
       }
     } catch (err) {
       console.error(
@@ -423,6 +425,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       );
     }
   }
+
+  console.log('[schedule-routine] future:', futureBlocks.length, 'scheduled:', scheduledIds.length);
 
   return jsonResponse(
     200,
