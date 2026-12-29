@@ -1,8 +1,17 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Clock, Heart, Lock } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  Clock,
+  Heart,
+  Lock,
+  PencilLine,
+  XCircle,
+} from 'lucide-react';
 import {
   CATEGORY_META,
   DayGoalTotals,
+  EffectiveRoutineBlock,
   LiveScheduleState,
   TuitionCaseMeta,
   formatCountdown,
@@ -21,19 +30,21 @@ interface HeroSpotlightProps {
   live: LiveScheduleState;
   activeCase: TuitionCaseMeta;
   totals: DayGoalTotals;
-  completedBlockIds: string[];
+  effectiveBlocks: EffectiveRoutineBlock[];
   onToggleBlock: (blockId: string) => void;
   onJumpToBlock: (blockId: string) => void;
 }
 
 function getBuddyNote(
   isSleep: boolean,
-  isDone: boolean,
+  status: 'done' | 'adjusted' | 'missed' | 'unlogged',
   allDone: boolean
 ): string {
   if (allDone) return 'All done today!';
+  if (status === 'adjusted') return 'Adjusted today';
+  if (status === 'missed') return 'Marked missed';
   if (isSleep) return 'Sleep well & recharge';
-  if (isDone) return 'Nice work, keep going!';
+  if (status === 'done') return 'Nice work, keep going!';
   return 'One step at a time';
 }
 
@@ -42,20 +53,30 @@ export function HeroSpotlight({
   live,
   activeCase,
   totals,
-  completedBlockIds,
+  effectiveBlocks,
   onToggleBlock,
   onJumpToBlock,
 }: HeroSpotlightProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const { time, period } = formatLiveClock(now);
-  const current = live.currentBlock;
+  const current = live.currentBlock
+    ? effectiveBlocks.find((b) => b.id === live.currentBlock?.id) ?? null
+    : null;
   const cat = current ? CATEGORY_META[current.category] : CATEGORY_META.break;
-  const isCurrentDone = current ? completedBlockIds.includes(current.id) : false;
+  const currentStatus = current?.effectiveStatus ?? 'unlogged';
+  const isCurrentDone = currentStatus === 'done';
+  const isCurrentAdjusted = currentStatus === 'adjusted';
+  const isCurrentMissed = currentStatus === 'missed';
   const isSleep = current?.category === 'sleep';
   const allDone =
     totals.totalBlocks > 0 && totals.blocksDone === totals.totalBlocks;
   const mascotSrc = isSleep ? MASCOT_SLEEP_URL : MASCOT_STUDY_URL;
-  const buddyNote = getBuddyNote(isSleep, isCurrentDone, allDone);
+  const buddyNote = getBuddyNote(isSleep, currentStatus, allDone);
+
+  const isDualGoal =
+    current &&
+    (current.goals.neetMins ?? 0) > 0 &&
+    (current.goals.boardsMins ?? 0) > 0;
 
   return (
     <section
@@ -70,13 +91,13 @@ export function HeroSpotlight({
           <span className="font-bold text-[#232030]">Right now</span>
           <span aria-hidden="true">·</span>
           <span className="font-bold" style={{ color: cat.text }}>
-            {current ? cat.label : 'Buffer'}
+            {current ? (isDualGoal ? 'NEET + Boards' : cat.label) : live.inBufferGap ? 'Open gap' : 'Day ended'}
           </span>
           <span className="hidden sm:inline" aria-hidden="true">
             ·
           </span>
           <span className="hidden sm:inline">
-            {activeCase.caseLabel} ({activeCase.shortTime})
+            {activeCase.name}
           </span>
         </div>
 
@@ -93,7 +114,6 @@ export function HeroSpotlight({
       {/* Main Row: Mascot Buddy + Title + Action */}
       <div className="mt-4 flex flex-col gap-4 sm:mt-5 md:flex-row md:items-center md:justify-between md:gap-6">
         <div className="flex min-w-0 items-center gap-3.5 sm:gap-5">
-          {/* Playful bordered mascot sticker */}
           <div className="flex shrink-0 flex-col items-center">
             <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-2xl border-2 border-[#232030] bg-white shadow-[0_3px_0_rgba(35,32,48,0.14)] sm:h-24 sm:w-24">
               {!imgFailed ? (
@@ -121,10 +141,14 @@ export function HeroSpotlight({
             </span>
           </div>
 
-          {/* Active Block Title & Details */}
+          {/* Active Block Title & Updated Time (NO description) */}
           <div className="min-w-0 flex-1">
             <h1 className="font-display text-xl font-extrabold leading-tight tracking-tight text-[#232030] break-words sm:text-2xl md:text-3xl [text-wrap:balance]">
-              {current ? current.title : 'Transition & get ready'}
+              {current
+                ? current.title
+                : live.inBufferGap
+                  ? 'Free time before next task'
+                  : 'End of day'}
             </h1>
             <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium text-[#3C374A] sm:text-sm">
               {current ? (
@@ -136,30 +160,18 @@ export function HeroSpotlight({
                   <span className="tabular-nums">
                     {formatDuration(current.durationMins)}
                   </span>
-                  {current.note && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{current.note}</span>
-                    </>
-                  )}
                 </>
+              ) : live.inBufferGap && live.bufferStart && live.bufferEnd ? (
+                <span className="font-mono font-semibold text-[#232030] tabular-nums">
+                  {formatTime12(live.bufferStart)} – {formatTime12(live.bufferEnd)}
+                </span>
               ) : (
-                <>
-                  {live.bufferStart && live.bufferEnd && (
-                    <span className="font-mono font-semibold text-[#232030] tabular-nums">
-                      {formatTime12(live.bufferStart)} –{' '}
-                      {formatTime12(live.bufferEnd)}
-                    </span>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>Short break before Tuition starts</span>
-                </>
+                <span>Resets automatically at 12:00 AM</span>
               )}
             </p>
           </div>
         </div>
 
-        {/* Full-width on phone for easy thumb tap, compact on laptop/desktop */}
         {current && (
           <button
             type="button"
@@ -168,18 +180,36 @@ export function HeroSpotlight({
             title={
               isCurrentDone
                 ? 'Unmark this block'
-                : `Unlocks at ${formatTime12(current.end)}`
+                : isCurrentAdjusted
+                  ? 'Marked Adjusted'
+                  : isCurrentMissed
+                    ? 'Marked Missed'
+                    : `Unlocks at ${formatTime12(current.end)}`
             }
             className={`inline-flex min-h-[46px] w-full shrink-0 items-center justify-center gap-2 rounded-2xl px-5 py-2.5 text-sm font-bold whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#232030] md:w-auto md:min-w-[168px] ${
               isCurrentDone
                 ? 'btn-tactile-active bg-[#047857] text-white cursor-pointer'
-                : 'border-[1.5px] border-[#232030]/45 bg-white/85 text-[#232030] cursor-not-allowed'
+                : isCurrentAdjusted
+                  ? 'border-[1.5px] border-[#B45309] bg-[#D97706] text-white cursor-not-allowed'
+                  : isCurrentMissed
+                    ? 'border-[1.5px] border-[#9F1239] bg-[#BE123C] text-white cursor-not-allowed'
+                    : 'border-[1.5px] border-[#232030]/45 bg-white/85 text-[#232030] cursor-not-allowed'
             }`}
           >
             {isCurrentDone ? (
               <>
                 <Check className="h-4 w-4" strokeWidth={2.75} aria-hidden="true" />
                 <span>Done</span>
+              </>
+            ) : isCurrentAdjusted ? (
+              <>
+                <PencilLine className="h-4 w-4" strokeWidth={2.25} aria-hidden="true" />
+                <span>Adjusted</span>
+              </>
+            ) : isCurrentMissed ? (
+              <>
+                <XCircle className="h-4 w-4" strokeWidth={2.25} aria-hidden="true" />
+                <span>Missed</span>
               </>
             ) : (
               <>
@@ -246,11 +276,13 @@ export function HeroSpotlight({
             </span>
           </button>
         ) : (
-          <div />
+          <span className="text-xs font-medium text-[#3C374A]">
+            No more tasks today
+          </span>
         )}
 
         <span className="font-mono shrink-0 text-xs font-semibold text-[#232030] tabular-nums">
-          {totals.blocksDone}/{totals.totalBlocks} blocks done today
+          {totals.blocksDone}/{totals.totalBlocks} done today
         </span>
       </div>
     </section>

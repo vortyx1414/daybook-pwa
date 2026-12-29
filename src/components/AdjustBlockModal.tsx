@@ -1,15 +1,18 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { PencilLine, Trash2, X } from 'lucide-react';
+import { PencilLine, RotateCcw, X } from 'lucide-react';
 import {
-  RoutineBlock,
+  DAY_END_MINUTE,
+  EffectiveRoutineBlock,
   formatDuration,
   formatTime12,
+  minutesToHHMM,
+  parseEndMinutes,
   parseTimeToMinutes,
 } from '../data/schedule';
 import { BlockAdjustmentLog } from '../lib/storage';
 
 interface AdjustBlockModalProps {
-  block: RoutineBlock | null;
+  block: EffectiveRoutineBlock | null;
   existingLog?: BlockAdjustmentLog;
   onClose: () => void;
   onSave: (blockId: string, log: BlockAdjustmentLog) => void;
@@ -17,20 +20,6 @@ interface AdjustBlockModalProps {
 }
 
 const SHIFT_PRESETS = [-30, -15, 15, 30, 60];
-
-function minutesToHHMM(totalMinutes: number): string {
-  const normalized = ((totalMinutes % 1440) + 1440) % 1440;
-  const h = Math.floor(normalized / 60);
-  const m = normalized % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
-function calcDurationMins(start: string, end: string): number {
-  const s = parseTimeToMinutes(start);
-  let e = parseTimeToMinutes(end);
-  if (e <= s) e += 1440;
-  return e - s;
-}
 
 export function AdjustBlockModal({
   block,
@@ -42,39 +31,72 @@ export function AdjustBlockModal({
   const [actualTitle, setActualTitle] = useState('');
   const [actualStart, setActualStart] = useState('09:00');
   const [actualEnd, setActualEnd] = useState('10:00');
+  const [startTouched, setStartTouched] = useState(false);
+  const [endTouched, setEndTouched] = useState(false);
   const [note, setNote] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!block) return;
-    setActualTitle(existingLog?.actualTitle || block.title);
+    setActualTitle(existingLog?.actualTitle || block.plannedTitle);
     setActualStart(existingLog?.actualStart || block.start);
     setActualEnd(existingLog?.actualEnd || block.end);
+    setStartTouched(Boolean(existingLog?.actualStart));
+    setEndTouched(Boolean(existingLog?.actualEnd));
     setNote(existingLog?.note || '');
+    setValidationError(null);
   }, [block, existingLog]);
+
+  const startMins = useMemo(() => parseTimeToMinutes(actualStart), [actualStart]);
+  const endMins = useMemo(
+    () => parseEndMinutes(actualEnd, startMins),
+    [actualEnd, startMins]
+  );
 
   const durationShiftMins = useMemo(() => {
     if (!block) return 0;
-    return calcDurationMins(actualStart, actualEnd) - block.durationMins;
-  }, [block, actualStart, actualEnd]);
+    const newDuration = Math.max(0, endMins - startMins);
+    return newDuration - block.plannedDurationMins;
+  }, [block, startMins, endMins]);
 
   if (!block) return null;
 
   function applyQuickShift(deltaMins: number) {
-    const newEnd = minutesToHHMM(parseTimeToMinutes(actualEnd) + deltaMins);
-    setActualEnd(newEnd);
+    const nextEnd = Math.min(
+      DAY_END_MINUTE,
+      Math.max(startMins + 5, endMins + deltaMins)
+    );
+    setActualEnd(minutesToHHMM(nextEnd));
+    setEndTouched(true);
+    setValidationError(null);
   }
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!block) return;
+
+    if (endMins <= startMins) {
+      setValidationError('End time must be after start time (up to 12:00 AM).');
+      return;
+    }
+
     const trimmedTitle = actualTitle.trim();
     const trimmedNote = note.trim();
+    const savedStart =
+      startTouched && actualStart !== block.plannedStart
+        ? actualStart
+        : undefined;
+    const savedEnd =
+      endTouched && actualEnd !== block.plannedEnd ? actualEnd : undefined;
+
     onSave(block.id, {
       status: 'adjusted',
       actualTitle:
-        trimmedTitle && trimmedTitle !== block.title ? trimmedTitle : undefined,
-      actualStart: actualStart !== block.start ? actualStart : undefined,
-      actualEnd: actualEnd !== block.end ? actualEnd : undefined,
+        trimmedTitle && trimmedTitle !== block.plannedTitle
+          ? trimmedTitle
+          : undefined,
+      actualStart: savedStart,
+      actualEnd: savedEnd,
       durationShiftMins: durationShiftMins !== 0 ? durationShiftMins : undefined,
       note: trimmedNote || undefined,
       updatedAt: new Date().toISOString(),
@@ -107,11 +129,11 @@ export function AdjustBlockModal({
                 id="adjust-dialog-title"
                 className="font-display text-lg font-extrabold text-[var(--ink)] leading-tight"
               >
-                Log Adjustment
+                Adjust Task
               </h3>
               <p className="mt-0.5 text-xs font-medium text-[var(--ink-muted)]">
-                Planned: {formatTime12(block.start)} – {formatTime12(block.end)} (
-                {formatDuration(block.durationMins)})
+                Planned: {formatTime12(block.plannedStart)} – {formatTime12(block.plannedEnd)} (
+                {formatDuration(block.plannedDurationMins)})
               </p>
             </div>
           </div>
@@ -132,14 +154,14 @@ export function AdjustBlockModal({
               htmlFor="adjust-title"
               className="block text-xs font-bold text-[var(--ink)]"
             >
-              What actually happened?
+              Task name
             </label>
             <input
               id="adjust-title"
               type="text"
               value={actualTitle}
               onChange={(e) => setActualTitle(e.target.value)}
-              placeholder={block.title}
+              placeholder={block.plannedTitle}
               className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3.5 py-2.5 text-sm font-medium text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
             />
           </div>
@@ -174,7 +196,11 @@ export function AdjustBlockModal({
                   id="adjust-start"
                   type="time"
                   value={actualStart}
-                  onChange={(e) => setActualStart(e.target.value)}
+                  onChange={(e) => {
+                    setActualStart(e.target.value);
+                    setStartTouched(true);
+                    setValidationError(null);
+                  }}
                   className="mt-1 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3 py-2 font-mono text-sm font-semibold text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
                 />
               </div>
@@ -183,13 +209,17 @@ export function AdjustBlockModal({
                   htmlFor="adjust-end"
                   className="block text-[11px] font-semibold text-[var(--ink-muted)]"
                 >
-                  End
+                  End (00:00 = 12 AM)
                 </label>
                 <input
                   id="adjust-end"
                   type="time"
                   value={actualEnd}
-                  onChange={(e) => setActualEnd(e.target.value)}
+                  onChange={(e) => {
+                    setActualEnd(e.target.value);
+                    setEndTouched(true);
+                    setValidationError(null);
+                  }}
                   className="mt-1 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3 py-2 font-mono text-sm font-semibold text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
                 />
               </div>
@@ -197,7 +227,7 @@ export function AdjustBlockModal({
 
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               <span className="mr-1 text-[11px] font-semibold text-[var(--ink-muted)]">
-                Quick shift end:
+                Shift end:
               </span>
               {SHIFT_PRESETS.map((delta) => (
                 <button
@@ -210,6 +240,16 @@ export function AdjustBlockModal({
                 </button>
               ))}
             </div>
+
+            <p className="text-[11px] font-medium text-[var(--ink-muted)]">
+              Changing the end time moves the next task’s start time automatically. Nothing passes 12:00 AM.
+            </p>
+
+            {validationError && (
+              <p role="alert" className="text-xs font-semibold text-[#9F1239]">
+                {validationError}
+              </p>
+            )}
           </div>
 
           <div>
@@ -217,7 +257,7 @@ export function AdjustBlockModal({
               htmlFor="adjust-note"
               className="block text-xs font-bold text-[var(--ink)]"
             >
-              Short reason / note{' '}
+              Note{' '}
               <span className="font-medium text-[var(--ink-muted)]">
                 (optional)
               </span>
@@ -228,7 +268,7 @@ export function AdjustBlockModal({
               maxLength={140}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g., Power cut, guest arrived, extra revision"
+              placeholder="Short reason for the change"
               className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3.5 py-2.5 text-sm font-medium text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
             />
           </div>
@@ -243,8 +283,8 @@ export function AdjustBlockModal({
                 }}
                 className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border-[1.5px] border-[#BE123C]/40 bg-[#FFE7EE] px-3 py-2 text-xs font-semibold text-[#9F1239] cursor-pointer hover:bg-[#FFD6E2]"
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Clear log</span>
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Undo adjustment</span>
               </button>
             ) : (
               <div />

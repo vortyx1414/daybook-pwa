@@ -1,4 +1,11 @@
-import { ClipboardList, Eye, MoonStar, RotateCcw, Sun } from 'lucide-react';
+import {
+  ClipboardList,
+  Eye,
+  MoonStar,
+  RotateCcw,
+  Settings,
+  Sun,
+} from 'lucide-react';
 
 export type ReadingTone = 'day' | 'sun' | 'dim';
 
@@ -9,6 +16,7 @@ interface HeaderProps {
   onOpenReport: () => void;
   onOpenReset: () => void;
   hasAnyProgress: boolean;
+  onOpenSettings: () => void;
 }
 
 const TONE_META: Record<
@@ -39,6 +47,7 @@ export function Header({
   onOpenReport,
   onOpenReset,
   hasAnyProgress,
+  onOpenSettings,
 }: HeaderProps) {
   const { label, title, Icon } = TONE_META[tone];
 
@@ -76,6 +85,16 @@ export function Header({
           >
             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">{label}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Settings"
+            aria-label="Open settings"
+            className="btn-tactile inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ink)] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:min-h-[42px] sm:px-3"
+          >
+            <Settings className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
 
           <button

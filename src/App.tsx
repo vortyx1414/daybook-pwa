@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   Plus,
@@ -11,27 +12,39 @@ import {
 import {
   CASE_ORDER,
   CaseId,
+  EffectiveRoutineBlock,
   PrayerItemId,
   RoutineBlock,
   TUITION_CASES,
+  calculateDayGoalTargets,
   calculateDayGoals,
   formatFriendlyDate,
   getLiveScheduleState,
   getMsUntilNextMidnight,
   getRoutineDateKey,
   isBlockTimeComplete,
+  resolveEffectiveSchedule,
 } from './data/schedule';
 import {
   BlockAdjustmentLog,
   DailyRecord,
+  RoutineViewMode,
+  SyncedScheduleMeta,
   buildCustomRoutineMeta,
+  buildFinalSchedulableBlocks,
   cloneBlocksForCustomDay,
+  computeScheduleFingerprint,
+  loadCustomTemplates,
   loadDayRecord,
   loadDayRecordWithMeta,
+  loadSyncedScheduleMeta,
+  saveCustomTemplates,
   saveDayRecord,
+  saveSyncedScheduleMeta,
 } from './lib/storage';
 import {
   buildRoutineTags,
+  getOneSignalSubscriptionId,
   getRoutineFriendlyLabel,
   initOneSignal,
   isOneSignalConfigured,
@@ -44,6 +57,22 @@ import {
   syncOneSignalTags,
   triggerDeviceVibration,
 } from './lib/onesignal';
+import { isFirebaseConfigured } from './lib/firebase';
+import {
+  buildCloudDayDoc,
+  buildCloudUserDoc,
+  cleanupOldDayDocs,
+  formatCloudErrorMessage,
+  hydrateOrSeedUserCloud,
+  saveCloudDayDoc,
+  saveCloudUserDoc,
+  signInWithRoomCode,
+  signOutCloud,
+  subscribeAuthUser,
+  subscribeCloudDayDoc,
+  subscribeCloudUserDoc,
+  type CloudUserSettings,
+} from './lib/cloudSync';
 import { Header, ReadingTone } from './components/Header';
 import { HeroSpotlight } from './components/HeroSpotlight';
 import { DailyGoalsStrip } from './components/DailyGoalsStrip';
@@ -53,13 +82,15 @@ import { ResetModal } from './components/ResetModal';
 import { AdjustBlockModal } from './components/AdjustBlockModal';
 import { CustomBlockModal } from './components/CustomBlockModal';
 import { DailyReportModal } from './components/DailyReportModal';
+import { SettingsModal } from './components/SettingsModal';
+import { LockScreen } from './components/LockScreen';
 import {
   AlertSetupStage,
   AlertsFlowControls,
   OfflineBanner,
   PWAInstallButton,
 } from './components/PWAControls';
-import { usePWAInstall } from './hooks/usePWA';
+import { useOnlineStatus, usePWAInstall } from './hooks/usePWA';
 
 const TONE_STORAGE_KEY = 'daybook_reading_tone_v1';
 const ALERTS_STORAGE_KEY = 'daybook_alerts_enabled_v1';
@@ -141,30 +172,327 @@ export default function App() {
 
   const [resetOpen, setResetOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
-  const [adjustingBlock, setAdjustingBlock] = useState<RoutineBlock | null>(
-    null
-  );
+  const [adjustingBlock, setAdjustingBlock] =
+    useState<EffectiveRoutineBlock | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [editingCustomBlock, setEditingCustomBlock] =
     useState<RoutineBlock | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(
     null
   );
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+  const [customTemplates, setCustomTemplates] = useState<RoutineBlock[]>(
+    loadCustomTemplates
+  );
+  const customTemplatesRef = useRef<RoutineBlock[]>(customTemplates);
+  customTemplatesRef.current = customTemplates;
+
+  const toneRef = useRef<ReadingTone>(tone);
+  toneRef.current = tone;
+  const alertsEnabledRef = useRef<boolean>(alertsEnabled);
+  alertsEnabledRef.current = alertsEnabled;
+  const alertStageRef = useRef<AlertSetupStage>(alertStage);
+  alertStageRef.current = alertStage;
+
+  const networkOnline = useOnlineStatus();
+  const [isOnline, setIsOnline] = useState<boolean>(networkOnline);
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+  useEffect(() => {
+    setIsOnline(networkOnline);
+  }, [networkOnline]);
+
+  const [authReady, setAuthReady] = useState<boolean>(
+    () => !isFirebaseConfigured()
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cloudUid, setCloudUid] = useState<string | null>(null);
+  const [cloudHydrated, setCloudHydrated] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<
+    'syncing' | 'synced' | 'offline' | 'error'
+  >('syncing');
+  const [cloudLastSyncedAt, setCloudLastSyncedAt] = useState<string | null>(
+    null
+  );
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const cloudUidRef = useRef<string | null>(null);
+  cloudUidRef.current = cloudUid;
+  const cloudHydratedRef = useRef(false);
+  cloudHydratedRef.current = cloudHydrated;
+  const needsInitialHydrationRef = useRef(false);
+  const pendingDaySaveRef = useRef(false);
+  const pendingUserSaveRef = useRef(false);
+  const wasOfflineRef = useRef(!networkOnline);
+  const cloudUserUpdatedAtRef = useRef<string>('');
+  const daySaveTimerRef = useRef<number | null>(null);
+  const userSaveTimerRef = useRef<number | null>(null);
+
+  const [confirmingRoutine, setConfirmingRoutine] = useState(false);
+  const [customDirty, setCustomDirty] = useState(false);
+  const [syncedScheduleMeta, setSyncedScheduleMeta] =
+    useState<SyncedScheduleMeta | null>(() =>
+      loadSyncedScheduleMeta(getRoutineDateKey(new Date()))
+    );
+  const syncedScheduleMetaRef = useRef<SyncedScheduleMeta | null>(
+    syncedScheduleMeta
+  );
+  syncedScheduleMetaRef.current = syncedScheduleMeta;
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const autoRescheduleTimerRef = useRef<number | null>(null);
+  const rescheduleInFlightRef = useRef(false);
+  const reschedulePendingRef = useRef<{
+    showFeedback: boolean;
+    isSwitch: boolean;
+  } | null>(null);
+  const lastAutoAttemptFpRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   // Track previous active block ID of the CONFIRMED routine for block-end alerts
   const prevConfirmedBlockIdRef = useRef<string | null>(null);
 
-  function showToast(message: string) {
-    setToastMessage(message);
+  function updateSyncedScheduleMeta(next: SyncedScheduleMeta | null) {
+    syncedScheduleMetaRef.current = next;
+    setSyncedScheduleMeta(next);
+    saveSyncedScheduleMeta(next);
+  }
+
+  function getFinalBlocksForMode(
+    mode: RoutineViewMode,
+    customBlocks: RoutineBlock[],
+    blockLogs: Record<string, BlockAdjustmentLog>
+  ) {
+    const baseBlocks =
+      mode === 'custom' ? customBlocks : TUITION_CASES[mode].blocks;
+    const effective = resolveEffectiveSchedule(baseBlocks, blockLogs);
+    return buildFinalSchedulableBlocks(
+      mode,
+      baseBlocks,
+      customBlocks,
+      blockLogs,
+      effective
+    );
+  }
+
+  function getCurrentSettings(): CloudUserSettings {
+    return {
+      tone: toneRef.current,
+      alertsEnabled: alertsEnabledRef.current,
+      alertsConfirmed: alertStageRef.current === 'confirmed',
+    };
+  }
+
+  function queueCloudDaySave(nextRecord: DailyRecord) {
+    const uid = cloudUidRef.current;
+    if (!uid) return;
+    if (!isOnlineRef.current || !cloudHydratedRef.current) {
+      pendingDaySaveRef.current = true;
+      if (!isOnlineRef.current) {
+        setCloudStatus('offline');
+      }
+      return;
+    }
+    if (daySaveTimerRef.current !== null) {
+      window.clearTimeout(daySaveTimerRef.current);
+    }
+    daySaveTimerRef.current = window.setTimeout(() => {
+      daySaveTimerRef.current = null;
+      const activeUid = cloudUidRef.current;
+      if (!activeUid || !cloudHydratedRef.current) return;
+      if (!isOnlineRef.current) {
+        pendingDaySaveRef.current = true;
+        setCloudStatus('offline');
+        return;
+      }
+      setCloudStatus('syncing');
+      void saveCloudDayDoc(activeUid, buildCloudDayDoc(nextRecord))
+        .then(() => {
+          pendingDaySaveRef.current = false;
+          setCloudStatus('synced');
+          setCloudError(null);
+          setCloudLastSyncedAt(new Date().toISOString());
+        })
+        .catch((err) => {
+          pendingDaySaveRef.current = true;
+          if (!isOnlineRef.current) {
+            setCloudStatus('offline');
+          } else {
+            setCloudStatus('error');
+            setCloudError(formatCloudErrorMessage(err));
+          }
+        });
+    }, 400);
+  }
+
+  function queueCloudUserSave(overrides?: {
+    settings?: CloudUserSettings;
+    defaultPreviewSlotId?: CaseId;
+    customTemplates?: RoutineBlock[];
+  }) {
+    const uid = cloudUidRef.current;
+    if (!uid) return;
+    if (!isOnlineRef.current || !cloudHydratedRef.current) {
+      pendingUserSaveRef.current = true;
+      if (!isOnlineRef.current) {
+        setCloudStatus('offline');
+      }
+      return;
+    }
+    if (userSaveTimerRef.current !== null) {
+      window.clearTimeout(userSaveTimerRef.current);
+    }
+    userSaveTimerRef.current = window.setTimeout(() => {
+      userSaveTimerRef.current = null;
+      const activeUid = cloudUidRef.current;
+      if (!activeUid || !cloudHydratedRef.current) return;
+      if (!isOnlineRef.current) {
+        pendingUserSaveRef.current = true;
+        setCloudStatus('offline');
+        return;
+      }
+      const updatedAt = new Date().toISOString();
+      cloudUserUpdatedAtRef.current = updatedAt;
+      const userDoc = buildCloudUserDoc({
+        settings: overrides?.settings ?? getCurrentSettings(),
+        defaultPreviewSlotId:
+          overrides?.defaultPreviewSlotId ?? recordRef.current.previewSlotId,
+        customTemplates:
+          overrides?.customTemplates ?? customTemplatesRef.current,
+        updatedAt,
+      });
+      setCloudStatus('syncing');
+      void saveCloudUserDoc(activeUid, userDoc)
+        .then(() => {
+          pendingUserSaveRef.current = false;
+          setCloudStatus('synced');
+          setCloudError(null);
+          setCloudLastSyncedAt(updatedAt);
+        })
+        .catch((err) => {
+          pendingUserSaveRef.current = true;
+          if (!isOnlineRef.current) {
+            setCloudStatus('offline');
+          } else {
+            setCloudStatus('error');
+            setCloudError(formatCloudErrorMessage(err));
+          }
+        });
+    }, 400);
+  }
+
+  async function runCloudHydration(uid: string): Promise<void> {
+    if (!isOnlineRef.current) {
+      needsInitialHydrationRef.current = true;
+      setCloudStatus('offline');
+      setCloudError(null);
+      return;
+    }
+
+    setCloudStatus('syncing');
+    setCloudError(null);
+
+    try {
+      const hadPendingDay = pendingDaySaveRef.current;
+      const hadPendingUser = pendingUserSaveRef.current;
+      const result = await hydrateOrSeedUserCloud(uid, {
+        record: recordRef.current,
+        settings: getCurrentSettings(),
+        customTemplates: customTemplatesRef.current,
+      });
+
+      if (cloudUidRef.current !== uid) return;
+
+      // Apply permanent user settings/templates unless device has unsynced offline edits
+      if (hadPendingUser) {
+        const updatedAt = new Date().toISOString();
+        cloudUserUpdatedAtRef.current = updatedAt;
+        await saveCloudUserDoc(
+          uid,
+          buildCloudUserDoc({
+            settings: getCurrentSettings(),
+            defaultPreviewSlotId: recordRef.current.previewSlotId,
+            customTemplates: customTemplatesRef.current,
+            updatedAt,
+          })
+        );
+        pendingUserSaveRef.current = false;
+      } else {
+        cloudUserUpdatedAtRef.current = result.userDoc.updatedAt;
+        setTone(result.userDoc.settings.tone);
+        customTemplatesRef.current = result.userDoc.customTemplates;
+        setCustomTemplates(result.userDoc.customTemplates);
+        saveCustomTemplates(result.userDoc.customTemplates);
+      }
+
+      // Apply today's cloud doc unless device has unsynced offline edits; keep OneSignal IDs local
+      if (hadPendingDay) {
+        await saveCloudDayDoc(uid, buildCloudDayDoc(recordRef.current));
+        pendingDaySaveRef.current = false;
+      } else if (result.dayDoc) {
+        const merged: DailyRecord = {
+          ...result.dayDoc,
+          scheduledNotificationIds: recordRef.current.scheduledNotificationIds,
+        };
+        recordRef.current = merged;
+        setRecord(merged);
+        saveDayRecord(merged);
+      } else if (result.userDoc.baseTimings.defaultPreviewSlotId) {
+        const baseSlot = result.userDoc.baseTimings.defaultPreviewSlotId;
+        const current = recordRef.current;
+        if (current.previewSlotId !== baseSlot && !current.confirmedSlotId) {
+          const updated: DailyRecord = {
+            ...current,
+            previewSlotId: baseSlot,
+            previewMode:
+              current.previewMode === 'custom' ? 'custom' : baseSlot,
+          };
+          recordRef.current = updated;
+          setRecord(updated);
+          saveDayRecord(updated);
+        }
+      }
+
+      needsInitialHydrationRef.current = false;
+      cloudHydratedRef.current = true;
+      setCloudHydrated(true);
+      setCloudStatus('synced');
+      setCloudError(null);
+      setCloudLastSyncedAt(new Date().toISOString());
+
+      if (result.migratedLocalUser || result.migratedLocalDay) {
+        showToast('Existing local data copied to cloud.');
+      }
+
+      // Delete only old day documents (< todayKey); permanent user data stays untouched
+      void cleanupOldDayDocs(uid, recordRef.current.dateKey).catch(() => {
+        // Non-critical background cleanup
+      });
+    } catch (err) {
+      if (cloudUidRef.current !== uid) return;
+      if (!isOnlineRef.current) {
+        needsInitialHydrationRef.current = true;
+        setCloudStatus('offline');
+        setCloudError(null);
+      } else {
+        needsInitialHydrationRef.current = true;
+        setCloudStatus('error');
+        setCloudError(formatCloudErrorMessage(err));
+      }
+    }
+  }
+
+  function showToast(message: string, tone: 'success' | 'error' = 'success') {
+    setToast({ message, tone });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
-      setToastMessage(null);
+      setToast(null);
       toastTimerRef.current = null;
-    }, 4200);
+    }, tone === 'error' ? 5600 : 4200);
   }
 
   useEffect(() => {
@@ -172,8 +500,199 @@ export default function App() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (daySaveTimerRef.current !== null) {
+        window.clearTimeout(daySaveTimerRef.current);
+      }
+      if (userSaveTimerRef.current !== null) {
+        window.clearTimeout(userSaveTimerRef.current);
+      }
+      if (autoRescheduleTimerRef.current !== null) {
+        window.clearTimeout(autoRescheduleTimerRef.current);
+      }
     };
   }, []);
+
+  // Listen to Firebase Auth state, hydrate/migrate on first login BEFORE attaching snapshots
+  useEffect(() => {
+    if (!isFirebaseConfigured()) {
+      setAuthReady(true);
+      return;
+    }
+
+    let cancelled = false;
+    const unsubscribe = subscribeAuthUser((user) => {
+      if (cancelled) return;
+      setAuthReady(true);
+      if (!user) {
+        cloudHydratedRef.current = false;
+        needsInitialHydrationRef.current = false;
+        pendingDaySaveRef.current = false;
+        pendingUserSaveRef.current = false;
+        setCloudHydrated(false);
+        setCloudUid(null);
+        setCloudError(null);
+        setCloudStatus('syncing');
+        return;
+      }
+
+      const uid = user.uid;
+      cloudHydratedRef.current = false;
+      setCloudHydrated(false);
+      setCloudUid(uid);
+      void runCloudHydration(uid);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  // On offline -> online reconnect: flush pending cloud changes and clear offline state
+  useEffect(() => {
+    if (!isOnline) {
+      wasOfflineRef.current = true;
+      if (cloudUidRef.current) {
+        setCloudStatus('offline');
+      }
+      return;
+    }
+
+    const reconnected = wasOfflineRef.current;
+    wasOfflineRef.current = false;
+    if (!reconnected) return;
+
+    // Allow auto-reschedule effect to run cleanly on reconnect
+    lastAutoAttemptFpRef.current = null;
+    setScheduleError(null);
+
+    const uid = cloudUidRef.current;
+    if (!uid || !isFirebaseConfigured()) return;
+
+    if (needsInitialHydrationRef.current || !cloudHydratedRef.current) {
+      void runCloudHydration(uid);
+      return;
+    }
+
+    if (pendingDaySaveRef.current || pendingUserSaveRef.current) {
+      setCloudStatus('syncing');
+      const tasks: Array<Promise<void>> = [];
+      if (pendingUserSaveRef.current) {
+        const updatedAt = new Date().toISOString();
+        cloudUserUpdatedAtRef.current = updatedAt;
+        tasks.push(
+          saveCloudUserDoc(
+            uid,
+            buildCloudUserDoc({
+              settings: getCurrentSettings(),
+              defaultPreviewSlotId: recordRef.current.previewSlotId,
+              customTemplates: customTemplatesRef.current,
+              updatedAt,
+            })
+          ).then(() => {
+            pendingUserSaveRef.current = false;
+          })
+        );
+      }
+      if (pendingDaySaveRef.current) {
+        tasks.push(
+          saveCloudDayDoc(uid, buildCloudDayDoc(recordRef.current)).then(() => {
+            pendingDaySaveRef.current = false;
+          })
+        );
+      }
+      void Promise.all(tasks)
+        .then(() => {
+          setCloudStatus('synced');
+          setCloudError(null);
+          setCloudLastSyncedAt(new Date().toISOString());
+          showToast('Back online — synced pending changes.');
+        })
+        .catch((err) => {
+          setCloudStatus('error');
+          setCloudError(formatCloudErrorMessage(err));
+        });
+    } else {
+      setCloudStatus('synced');
+    }
+  }, [isOnline]);
+
+  // Keep signed-in devices in sync via Firestore snapshots ONLY after initial hydration succeeds
+  useEffect(() => {
+    if (!cloudUid || !cloudHydrated || !isOnline || !isFirebaseConfigured()) {
+      return;
+    }
+
+    const fallbackUserDoc = buildCloudUserDoc({
+      settings: getCurrentSettings(),
+      defaultPreviewSlotId: recordRef.current.previewSlotId,
+      customTemplates: customTemplatesRef.current,
+    });
+
+    const unsubUser = subscribeCloudUserDoc(
+      cloudUid,
+      fallbackUserDoc,
+      (remoteUser) => {
+        if (!cloudHydratedRef.current) return;
+        if (pendingUserSaveRef.current) return;
+        if (
+          cloudUserUpdatedAtRef.current &&
+          remoteUser.updatedAt <= cloudUserUpdatedAtRef.current
+        ) {
+          return;
+        }
+        cloudUserUpdatedAtRef.current = remoteUser.updatedAt;
+        setTone(remoteUser.settings.tone);
+        customTemplatesRef.current = remoteUser.customTemplates;
+        setCustomTemplates(remoteUser.customTemplates);
+        saveCustomTemplates(remoteUser.customTemplates);
+        setCloudStatus('synced');
+        setCloudLastSyncedAt(new Date().toISOString());
+      },
+      (err) => {
+        if (!isOnlineRef.current) {
+          setCloudStatus('offline');
+        } else {
+          setCloudStatus('error');
+          setCloudError(formatCloudErrorMessage(err));
+        }
+      }
+    );
+
+    const unsubDay = subscribeCloudDayDoc(
+      cloudUid,
+      todayKey,
+      (remoteDay) => {
+        if (!cloudHydratedRef.current) return;
+        if (pendingDaySaveRef.current) return;
+        const local = recordRef.current;
+        if (local.dateKey !== remoteDay.dateKey) return;
+        if (local.updatedAt && remoteDay.updatedAt <= local.updatedAt) return;
+        const merged: DailyRecord = {
+          ...remoteDay,
+          scheduledNotificationIds: local.scheduledNotificationIds,
+        };
+        recordRef.current = merged;
+        setRecord(merged);
+        saveDayRecord(merged);
+        setCloudStatus('synced');
+        setCloudLastSyncedAt(new Date().toISOString());
+      },
+      (err) => {
+        if (!isOnlineRef.current) {
+          setCloudStatus('offline');
+        } else {
+          setCloudStatus('error');
+          setCloudError(formatCloudErrorMessage(err));
+        }
+      }
+    );
+
+    return () => {
+      unsubUser();
+      unsubDay();
+    };
+  }, [cloudUid, cloudHydrated, isOnline, todayKey]);
 
   // Initialize OneSignal Web Push cleanly on unified root / scope and sync confirmed routine tags
   useEffect(() => {
@@ -237,6 +756,9 @@ export default function App() {
       if (latest.dateKey !== currentKey) {
         const previousScheduledIds = latest.scheduledNotificationIds;
         prevConfirmedBlockIdRef.current = null;
+        lastAutoAttemptFpRef.current = null;
+        updateSyncedScheduleMeta(null);
+        setScheduleError(null);
         const fresh = loadDayRecord(currentKey);
         recordRef.current = fresh;
         setRecord(fresh);
@@ -257,6 +779,11 @@ export default function App() {
             slotId: null,
             dateKey: currentKey,
             previousNotificationIds: previousScheduledIds,
+          });
+        }
+        if (cloudUidRef.current && cloudHydratedRef.current) {
+          void cleanupOldDayDocs(cloudUidRef.current, currentKey).catch(() => {
+            // Non-critical background cleanup
           });
         }
         return;
@@ -300,7 +827,7 @@ export default function App() {
     };
   }, []);
 
-  // Previewed routine drives what the user sees on screen (standard slot OR Custom / Off-Day)
+  // Previewed routine drives what the user sees on screen (Morning, Afternoon, or Custom)
   const isCustomMode = record.previewMode === 'custom';
   const previewCase = useMemo(
     () =>
@@ -309,28 +836,69 @@ export default function App() {
         : TUITION_CASES[record.previewSlotId],
     [isCustomMode, record.customBlocks, record.previewSlotId]
   );
+  const previewEffectiveBlocks = useMemo(
+    () =>
+      resolveEffectiveSchedule(
+        previewCase.blocks,
+        record.blockLogs,
+        record.completedBlockIds
+      ),
+    [previewCase.blocks, record.blockLogs, record.completedBlockIds]
+  );
   const live = useMemo(
-    () => getLiveScheduleState(previewCase.blocks, now),
-    [previewCase.blocks, now]
+    () => getLiveScheduleState(previewEffectiveBlocks, now),
+    [previewEffectiveBlocks, now]
+  );
+  const targets = useMemo(
+    () => calculateDayGoalTargets(previewCase.blocks),
+    [previewCase.blocks]
   );
   const totals = useMemo(
     () =>
       calculateDayGoals(
-        previewCase.blocks,
+        previewEffectiveBlocks,
         record.completedBlockIds,
-        record.completedPrayers
+        record.completedPrayers,
+        record.blockLogs
       ),
-    [previewCase.blocks, record.completedBlockIds, record.completedPrayers]
+    [
+      previewEffectiveBlocks,
+      record.completedBlockIds,
+      record.completedPrayers,
+      record.blockLogs,
+    ]
   );
 
   // Confirmed routine (ONLY) drives live block-end alerts and OneSignal sync
-  const confirmedCase = record.confirmedSlotId
-    ? TUITION_CASES[record.confirmedSlotId]
-    : null;
+  const confirmedCase = useMemo(() => {
+    if (!record.confirmedSlotId) return null;
+    if (record.confirmedSlotId === 'custom') {
+      return buildCustomRoutineMeta(record.customBlocks);
+    }
+    return TUITION_CASES[record.confirmedSlotId];
+  }, [record.confirmedSlotId, record.customBlocks]);
+  const confirmedEffectiveBlocks = useMemo(
+    () =>
+      confirmedCase
+        ? resolveEffectiveSchedule(
+            confirmedCase.blocks,
+            record.blockLogs,
+            record.completedBlockIds
+          )
+        : [],
+    [confirmedCase, record.blockLogs, record.completedBlockIds]
+  );
   const confirmedLive = useMemo(
     () =>
-      confirmedCase ? getLiveScheduleState(confirmedCase.blocks, now) : null,
-    [confirmedCase, now]
+      confirmedCase
+        ? getLiveScheduleState(
+            confirmedEffectiveBlocks.filter(
+              (b) => b.effectiveStatus !== 'missed' && !b.autoMissed
+            ),
+            now
+          )
+        : null,
+    [confirmedCase, confirmedEffectiveBlocks, now]
   );
 
   // Keep OneSignal next-block tags synced ONLY for the confirmed routine
@@ -355,7 +923,7 @@ export default function App() {
 
     if (prevId && prevId !== currentId) {
       const endedBlock =
-        confirmedCase.blocks.find((b) => b.id === prevId) ?? null;
+        confirmedEffectiveBlocks.find((b) => b.id === prevId) ?? null;
       if (
         endedBlock &&
         isBlockTimeComplete(endedBlock, confirmedLive.routineSeconds)
@@ -373,22 +941,145 @@ export default function App() {
     prevConfirmedBlockIdRef.current = currentId;
   }, [
     confirmedCase,
+    confirmedEffectiveBlocks,
     confirmedLive,
     alertsEnabled,
     record.confirmedSlotId,
   ]);
 
   function persist(next: DailyRecord) {
-    recordRef.current = next;
-    setRecord(next);
-    saveDayRecord(next);
+    const stamped: DailyRecord = {
+      ...next,
+      updatedAt: new Date().toISOString(),
+    };
+    const prevSlot = recordRef.current.previewSlotId;
+    recordRef.current = stamped;
+    setRecord(stamped);
+    saveDayRecord(stamped);
+    queueCloudDaySave(stamped);
+    if (stamped.previewSlotId !== prevSlot) {
+      queueCloudUserSave({ defaultPreviewSlotId: stamped.previewSlotId });
+    }
+  }
+
+  function updateCustomTemplates(blocks: RoutineBlock[]) {
+    customTemplatesRef.current = blocks;
+    setCustomTemplates(blocks);
+    saveCustomTemplates(blocks);
+    queueCloudUserSave({ customTemplates: blocks });
+  }
+
+  function handleSelectTone(nextTone: ReadingTone) {
+    toneRef.current = nextTone;
+    setTone(nextTone);
+    queueCloudUserSave({
+      settings: {
+        ...getCurrentSettings(),
+        tone: nextTone,
+      },
+    });
   }
 
   function handleCycleTone() {
-    setTone((curr) => {
-      const idx = TONE_ORDER.indexOf(curr);
-      return TONE_ORDER[(idx + 1) % TONE_ORDER.length];
-    });
+    const idx = TONE_ORDER.indexOf(toneRef.current);
+    const next = TONE_ORDER[(idx + 1) % TONE_ORDER.length];
+    handleSelectTone(next);
+  }
+
+  function handleRetryConnection() {
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      setIsOnline(true);
+    } else {
+      setIsOnline(false);
+    }
+  }
+
+  async function handleSubmitRoomCode(
+    roomCode: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!isOnlineRef.current) {
+      return {
+        ok: false,
+        error: 'You’re offline and can’t unlock until you reconnect.',
+      };
+    }
+    setCloudBusy(true);
+    try {
+      const res = await signInWithRoomCode(roomCode);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      return { ok: true };
+    } finally {
+      setCloudBusy(false);
+    }
+  }
+
+  async function handleSyncNow() {
+    const uid = cloudUidRef.current;
+    if (!uid) return;
+    if (!isOnlineRef.current) {
+      setCloudStatus('offline');
+      showToast('You’re offline — changes will sync when you reconnect.', 'error');
+      return;
+    }
+    setCloudBusy(true);
+    setCloudStatus('syncing');
+    setCloudError(null);
+    try {
+      if (needsInitialHydrationRef.current || !cloudHydratedRef.current) {
+        await runCloudHydration(uid);
+        return;
+      }
+      const updatedAt = new Date().toISOString();
+      cloudUserUpdatedAtRef.current = updatedAt;
+      const userDoc = buildCloudUserDoc({
+        settings: getCurrentSettings(),
+        defaultPreviewSlotId: recordRef.current.previewSlotId,
+        customTemplates: customTemplatesRef.current,
+        updatedAt,
+      });
+      await Promise.all([
+        saveCloudUserDoc(uid, userDoc),
+        saveCloudDayDoc(uid, buildCloudDayDoc(recordRef.current)),
+      ]);
+      pendingDaySaveRef.current = false;
+      pendingUserSaveRef.current = false;
+      void cleanupOldDayDocs(uid, recordRef.current.dateKey).catch(() => {
+        // Non-critical background cleanup
+      });
+      setCloudStatus('synced');
+      setCloudLastSyncedAt(updatedAt);
+      showToast('Synced with cloud.');
+    } catch (err) {
+      setCloudStatus('error');
+      setCloudError(formatCloudErrorMessage(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  }
+
+  async function handleSignOutCloud() {
+    setCloudBusy(true);
+    try {
+      if (daySaveTimerRef.current !== null) {
+        window.clearTimeout(daySaveTimerRef.current);
+        daySaveTimerRef.current = null;
+      }
+      if (userSaveTimerRef.current !== null) {
+        window.clearTimeout(userSaveTimerRef.current);
+        userSaveTimerRef.current = null;
+      }
+      if (autoRescheduleTimerRef.current !== null) {
+        window.clearTimeout(autoRescheduleTimerRef.current);
+        autoRescheduleTimerRef.current = null;
+      }
+      await signOutCloud();
+      setSettingsOpen(false);
+      showToast('Signed out. Local data stays on this device.');
+    } finally {
+      setCloudBusy(false);
+    }
   }
 
   async function handleEnableAlerts() {
@@ -406,10 +1097,16 @@ export default function App() {
         const confirmedId = recordRef.current.confirmedSlotId;
         syncConfirmedRoutineTags(confirmedId, recordRef.current.dateKey);
         if (confirmedId) {
-          const cLive = getLiveScheduleState(
-            TUITION_CASES[confirmedId].blocks,
-            new Date()
-          );
+          const confirmedBase =
+            confirmedId === 'custom'
+              ? recordRef.current.customBlocks
+              : TUITION_CASES[confirmedId].blocks;
+          const confirmedResolved = resolveEffectiveSchedule(
+            confirmedBase,
+            recordRef.current.blockLogs,
+            recordRef.current.completedBlockIds
+          ).filter((b) => b.effectiveStatus !== 'missed' && !b.autoMissed);
+          const cLive = getLiveScheduleState(confirmedResolved, new Date());
           syncOneSignalTags(buildRoutineTags(confirmedId, cLive.nextBlock));
         }
         const slotCopy = confirmedId
@@ -467,8 +1164,15 @@ export default function App() {
     } catch {
       // Ignore storage issues
     }
+    alertStageRef.current = 'confirmed';
     setAlertStage('confirmed');
     setAlertNotice(null);
+    queueCloudUserSave({
+      settings: {
+        ...getCurrentSettings(),
+        alertsConfirmed: true,
+      },
+    });
   }
 
   function handlePreviewSlot(slot: CaseId) {
@@ -484,7 +1188,9 @@ export default function App() {
     const baseBlocks =
       record.customBlocks.length > 0
         ? record.customBlocks
-        : cloneBlocksForCustomDay(TUITION_CASES[record.previewSlotId].blocks);
+        : customTemplatesRef.current.length > 0
+          ? cloneBlocksForCustomDay(customTemplatesRef.current)
+          : cloneBlocksForCustomDay(TUITION_CASES[record.previewSlotId].blocks);
     persist({
       ...record,
       previewMode: 'custom',
@@ -501,6 +1207,10 @@ export default function App() {
       previewMode: 'custom',
       customBlocks: freshBlocks,
     });
+    updateCustomTemplates(freshBlocks);
+    if (record.confirmedSlotId === 'custom') {
+      setCustomDirty(true);
+    }
     showToast(
       `Copied blocks from ${TUITION_CASES[record.previewSlotId].shortTime} into Custom / Off-Day.`
     );
@@ -517,6 +1227,10 @@ export default function App() {
       previewMode: 'custom',
       customBlocks: nextBlocks,
     });
+    updateCustomTemplates(nextBlocks);
+    if (record.confirmedSlotId === 'custom') {
+      setCustomDirty(true);
+    }
     showToast(exists ? 'Custom block updated.' : 'Custom block added for today.');
   }
 
@@ -530,99 +1244,432 @@ export default function App() {
       completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
       blockLogs: nextLogs,
     });
+    updateCustomTemplates(nextBlocks);
+    if (record.confirmedSlotId === 'custom') {
+      setCustomDirty(true);
+    }
     showToast('Custom block removed.');
   }
 
-  function handleConfirmRoutine() {
-    const targetSlot = record.previewSlotId;
-    const prevConfirmed = record.confirmedSlotId;
-    const previousScheduledIds = record.scheduledNotificationIds;
-    const isSwitching =
-      prevConfirmed !== null && prevConfirmed !== targetSlot;
-    const friendlyLabel = getRoutineFriendlyLabel(targetSlot);
+  async function executeRoutineSchedule(params: {
+    targetMode: RoutineViewMode;
+    dateKey: string;
+    showFeedback: boolean;
+    isSwitch: boolean;
+    prevConfirmed: RoutineViewMode | null;
+    updateConfirmedState: boolean;
+  }): Promise<boolean> {
+    if (rescheduleInFlightRef.current) {
+      reschedulePendingRef.current = {
+        showFeedback:
+          params.showFeedback || Boolean(reschedulePendingRef.current?.showFeedback),
+        isSwitch: params.isSwitch || Boolean(reschedulePendingRef.current?.isSwitch),
+      };
+      return false;
+    }
 
-    // Reset previous block-end tracker so the newly confirmed routine starts fresh
-    prevConfirmedBlockIdRef.current = null;
-
-    // Preserve completed ticks, logs & custom blocks intact on switch
-    // Clear old scheduledNotificationIds optimistically until server returns the new batch
-    const nextRecord: DailyRecord = {
-      ...record,
-      dateKey: todayKey,
-      previewSlotId: targetSlot,
-      previewMode: targetSlot,
-      confirmedSlotId: targetSlot,
-      scheduledNotificationIds: [],
-    };
-    persist(nextRecord);
-
-    console.info(
-      isSwitching
-        ? '[RoutineSync] Routine switched mid-day:'
-        : '[RoutineSync] Routine confirmed for today:',
-      {
-        dateKey: todayKey,
-        previousSlotId: prevConfirmed,
-        confirmedSlotId: targetSlot,
-        label: friendlyLabel,
-        preservedTicks: record.completedBlockIds.length,
-        previousScheduledCount: previousScheduledIds.length,
+    if (!isOnlineRef.current) {
+      const msg =
+        'You’re offline — notification changes need internet and will sync when you reconnect.';
+      if (params.updateConfirmedState) {
+        const latest = recordRef.current;
+        const isTargetCustom = params.targetMode === 'custom';
+        prevConfirmedBlockIdRef.current = null;
+        const nextRecord: DailyRecord = {
+          ...latest,
+          dateKey: params.dateKey,
+          previewMode: params.targetMode,
+          previewSlotId:
+            params.targetMode === 'custom'
+              ? latest.previewSlotId
+              : params.targetMode,
+          confirmedSlotId: params.targetMode,
+        };
+        persist(nextRecord);
+        if (isTargetCustom) {
+          setCustomDirty(false);
+        }
       }
-    );
-
-    const targetLive = getLiveScheduleState(
-      TUITION_CASES[targetSlot].blocks,
-      new Date()
-    );
-    const syncBackupTags = () => {
-      syncConfirmedRoutineTags(targetSlot, todayKey);
-      if (alertsEnabled) {
-        syncOneSignalTags(buildRoutineTags(targetSlot, targetLive.nextBlock));
+      updateSyncedScheduleMeta(null);
+      setScheduleError(msg);
+      if (params.showFeedback) {
+        showToast(msg, 'error');
       }
-    };
+      return false;
+    }
 
-    const runServerSchedule = async () => {
+    rescheduleInFlightRef.current = true;
+    if (params.showFeedback) {
+      setConfirmingRoutine(true);
+    }
+
+    try {
       if (isOneSignalConfigured()) {
         await initOneSignal();
-        syncBackupTags();
       }
+
+      const latest = recordRef.current;
+      const isTargetCustom = params.targetMode === 'custom';
+      const finalBlocks = getFinalBlocksForMode(
+        params.targetMode,
+        latest.customBlocks,
+        latest.blockLogs
+      );
+
+      if (isTargetCustom && finalBlocks.length === 0) {
+        const msg =
+          latest.customBlocks.length === 0
+            ? 'Add at least one block first to confirm your Custom routine.'
+            : 'All custom blocks are dismissed. Restore or add a block to schedule reminders.';
+        updateSyncedScheduleMeta(null);
+        setScheduleError(msg);
+        if (params.showFeedback) {
+          showToast(msg, 'error');
+        }
+        return false;
+      }
+
+      const subscriptionId = getOneSignalSubscriptionId();
+      if (!subscriptionId) {
+        const msg =
+          'Push alerts are not enabled on this device yet. Tap "Enable Alerts" first to schedule closed-app notifications.';
+        updateSyncedScheduleMeta(null);
+        setScheduleError(msg);
+        if (params.showFeedback) {
+          showToast(msg, 'error');
+        }
+        return false;
+      }
+
+      const fingerprint = computeScheduleFingerprint(
+        params.dateKey,
+        params.targetMode,
+        finalBlocks
+      );
+      lastAutoAttemptFpRef.current = fingerprint;
+
       const res = await scheduleRoutineOnServer({
-        slotId: targetSlot,
-        dateKey: todayKey,
-        previousNotificationIds: previousScheduledIds,
+        slotId: params.targetMode,
+        dateKey: params.dateKey,
+        previousNotificationIds: latest.scheduledNotificationIds,
+        blocks: finalBlocks,
       });
-      if (res.ok) {
-        const latest = recordRef.current;
-        if (
-          latest.dateKey === todayKey &&
-          latest.confirmedSlotId === targetSlot
-        ) {
-          persist({
-            ...latest,
+
+      const currentAfter = recordRef.current;
+
+      if (!res.ok) {
+        const errorMsg = res.error
+          ? `Could not sync reminders: ${res.error}`
+          : 'Could not sync reminders. Please try again.';
+        console.error('[RoutineSync] Scheduling did not sync all blocks:', {
+          targetMode: params.targetMode,
+          error: res.error,
+          futureCount: res.futureCount,
+          scheduledCount: res.scheduledIds.length,
+          oneSignalStatus: res.oneSignalStatus,
+          oneSignalResponse: res.oneSignalResponse,
+          failures: res.failures,
+        });
+        updateSyncedScheduleMeta(null);
+        setScheduleError(errorMsg);
+        // Save any IDs created before failure so the next retry cancels them cleanly
+        if (res.scheduledIds.length > 0 || res.cancelledCount > 0) {
+          const nextLocal: DailyRecord = {
+            ...currentAfter,
             scheduledNotificationIds: res.scheduledIds,
+          };
+          recordRef.current = nextLocal;
+          setRecord(nextLocal);
+          saveDayRecord(nextLocal);
+        }
+        showToast(errorMsg, 'error');
+        return false;
+      }
+
+      // Strictly only reached when ALL future blocks were scheduled cleanly
+      const syncedMeta: SyncedScheduleMeta = {
+        dateKey: params.dateKey,
+        fingerprint,
+        syncedAt: new Date().toISOString(),
+        scheduledCount: res.scheduledIds.length,
+        futureCount: res.futureCount ?? res.scheduledIds.length,
+      };
+      updateSyncedScheduleMeta(syncedMeta);
+      setScheduleError(null);
+
+      if (params.updateConfirmedState) {
+        prevConfirmedBlockIdRef.current = null;
+        const nextRecord: DailyRecord = {
+          ...currentAfter,
+          dateKey: params.dateKey,
+          previewMode: params.targetMode,
+          previewSlotId:
+            params.targetMode === 'custom'
+              ? currentAfter.previewSlotId
+              : params.targetMode,
+          confirmedSlotId: params.targetMode,
+          scheduledNotificationIds: res.scheduledIds,
+        };
+        persist(nextRecord);
+        if (isTargetCustom) {
+          setCustomDirty(false);
+        }
+      } else {
+        const nextLocal: DailyRecord = {
+          ...currentAfter,
+          scheduledNotificationIds: res.scheduledIds,
+        };
+        recordRef.current = nextLocal;
+        setRecord(nextLocal);
+        saveDayRecord(nextLocal);
+        if (isTargetCustom) {
+          setCustomDirty(false);
+        }
+      }
+
+      const friendlyLabel = getRoutineFriendlyLabel(params.targetMode);
+      console.info(
+        params.isSwitch
+          ? '[RoutineSync] Routine switched mid-day:'
+          : '[RoutineSync] Routine notifications synced:',
+        {
+          dateKey: params.dateKey,
+          previousSlotId: params.prevConfirmed,
+          confirmedSlotId: params.targetMode,
+          label: friendlyLabel,
+          scheduledCount: res.scheduledIds.length,
+          futureCount: res.futureCount,
+          cancelledCount: res.cancelledCount,
+          preservedTicks: currentAfter.completedBlockIds.length,
+        }
+      );
+
+      if (isOneSignalConfigured()) {
+        syncConfirmedRoutineTags(params.targetMode, params.dateKey);
+        if (alertsEnabledRef.current) {
+          const targetBase =
+            params.targetMode === 'custom'
+              ? currentAfter.customBlocks
+              : TUITION_CASES[params.targetMode].blocks;
+          const targetResolved = resolveEffectiveSchedule(
+            targetBase,
+            currentAfter.blockLogs,
+            currentAfter.completedBlockIds
+          ).filter((b) => b.effectiveStatus !== 'missed' && !b.autoMissed);
+          const targetLive = getLiveScheduleState(targetResolved, new Date());
+          syncOneSignalTags(
+            buildRoutineTags(params.targetMode, targetLive.nextBlock)
+          );
+        }
+      }
+
+      if (params.showFeedback) {
+        showToast(
+          params.isSwitch
+            ? `Switched routine to ${friendlyLabel}. Reminders updated.`
+            : `Routine locked to ${friendlyLabel}. Reminders updated.`
+        );
+      } else {
+        showToast('Schedule changed — notifications updated.');
+      }
+      return true;
+    } finally {
+      rescheduleInFlightRef.current = false;
+      if (params.showFeedback) {
+        setConfirmingRoutine(false);
+      }
+      const pending = reschedulePendingRef.current;
+      if (pending) {
+        reschedulePendingRef.current = null;
+        const latest = recordRef.current;
+        if (latest.confirmedSlotId) {
+          void executeRoutineSchedule({
+            targetMode: latest.confirmedSlotId,
+            dateKey: latest.dateKey,
+            showFeedback: pending.showFeedback,
+            isSwitch: pending.isSwitch,
+            prevConfirmed: latest.confirmedSlotId,
+            updateConfirmedState: false,
           });
         }
       }
-    };
-    void runServerSchedule();
+    }
+  }
 
-    showToast(
-      isSwitching
-        ? `Switched routine to ${friendlyLabel}. Reminders updated.`
-        : `Routine locked to ${friendlyLabel}. Reminders updated.`
+  // Compute deterministic fingerprint of today's CONFIRMED final block list
+  const confirmedFinalBlocks = useMemo(() => {
+    if (!record.confirmedSlotId) return [];
+    return getFinalBlocksForMode(
+      record.confirmedSlotId,
+      record.customBlocks,
+      record.blockLogs
     );
+  }, [record.confirmedSlotId, record.customBlocks, record.blockLogs]);
+
+  const confirmedFingerprint = useMemo(
+    () =>
+      computeScheduleFingerprint(
+        todayKey,
+        record.confirmedSlotId,
+        confirmedFinalBlocks
+      ),
+    [todayKey, record.confirmedSlotId, confirmedFinalBlocks]
+  );
+
+  const isConfirmedSyncedOnDevice = Boolean(
+    isOnline &&
+      record.confirmedSlotId &&
+      syncedScheduleMeta &&
+      syncedScheduleMeta.dateKey === todayKey &&
+      syncedScheduleMeta.fingerprint === confirmedFingerprint
+  );
+
+  // Automatically reschedule (or cancel) whenever today's confirmed routine,
+  // edited times, custom blocks, or dismissed blocks change (local, cross-device, or reconnect)
+  useEffect(() => {
+    if (autoRescheduleTimerRef.current !== null) {
+      window.clearTimeout(autoRescheduleTimerRef.current);
+      autoRescheduleTimerRef.current = null;
+    }
+
+    if (!cloudUid) {
+      return;
+    }
+
+    if (!isOnline) {
+      if (record.confirmedSlotId) {
+        const isStale =
+          !syncedScheduleMetaRef.current ||
+          syncedScheduleMetaRef.current.dateKey !== todayKey ||
+          syncedScheduleMetaRef.current.fingerprint !== confirmedFingerprint;
+        if (isStale) {
+          setScheduleError(
+            'You’re offline — notifications will reschedule when you reconnect.'
+          );
+        }
+      }
+      return;
+    }
+
+    if (!record.confirmedSlotId) {
+      lastAutoAttemptFpRef.current = null;
+      if (syncedScheduleMetaRef.current !== null) {
+        updateSyncedScheduleMeta(null);
+      }
+      setScheduleError(null);
+      if (record.scheduledNotificationIds.length > 0 && !rescheduleInFlightRef.current) {
+        const idsToCancel = record.scheduledNotificationIds;
+        rescheduleInFlightRef.current = true;
+        void scheduleRoutineOnServer({
+          slotId: null,
+          dateKey: todayKey,
+          previousNotificationIds: idsToCancel,
+        })
+          .then((res) => {
+            if (res.ok) {
+              const curr = recordRef.current;
+              const cleared: DailyRecord = {
+                ...curr,
+                scheduledNotificationIds: [],
+              };
+              recordRef.current = cleared;
+              setRecord(cleared);
+              saveDayRecord(cleared);
+            }
+          })
+          .finally(() => {
+            rescheduleInFlightRef.current = false;
+          });
+      }
+      return;
+    }
+
+    // Already synced for this exact fingerprint on THIS device
+    if (
+      syncedScheduleMetaRef.current &&
+      syncedScheduleMetaRef.current.dateKey === todayKey &&
+      syncedScheduleMetaRef.current.fingerprint === confirmedFingerprint
+    ) {
+      setScheduleError(null);
+      return;
+    }
+
+    // Avoid looping on repeated automatic attempts for the exact same failed fingerprint
+    if (lastAutoAttemptFpRef.current === confirmedFingerprint) {
+      return;
+    }
+
+    autoRescheduleTimerRef.current = window.setTimeout(() => {
+      autoRescheduleTimerRef.current = null;
+      const latest = recordRef.current;
+      if (!isOnlineRef.current || !latest.confirmedSlotId || latest.dateKey !== todayKey) {
+        return;
+      }
+      void executeRoutineSchedule({
+        targetMode: latest.confirmedSlotId,
+        dateKey: todayKey,
+        showFeedback: false,
+        isSwitch: false,
+        prevConfirmed: latest.confirmedSlotId,
+        updateConfirmedState: false,
+      });
+    }, 650);
+
+    return () => {
+      if (autoRescheduleTimerRef.current !== null) {
+        window.clearTimeout(autoRescheduleTimerRef.current);
+        autoRescheduleTimerRef.current = null;
+      }
+    };
+  }, [
+    cloudUid,
+    isOnline,
+    record.confirmedSlotId,
+    record.scheduledNotificationIds.length,
+    confirmedFingerprint,
+    todayKey,
+    alertsEnabled,
+  ]);
+
+  async function handleConfirmRoutine() {
+    if (confirmingRoutine) return;
+
+    const targetMode = record.previewMode;
+    const isTargetCustom = targetMode === 'custom';
+    if (isTargetCustom && record.customBlocks.length === 0) {
+      showToast(
+        'Add at least one block first to confirm your Custom routine.',
+        'error'
+      );
+      return;
+    }
+
+    const prevConfirmed = record.confirmedSlotId;
+    const isSwitching =
+      prevConfirmed !== null && prevConfirmed !== targetMode;
+
+    // Reset auto-attempt guard so an explicit user click always retries cleanly
+    lastAutoAttemptFpRef.current = null;
+    await executeRoutineSchedule({
+      targetMode,
+      dateKey: todayKey,
+      showFeedback: true,
+      isSwitch: isSwitching,
+      prevConfirmed,
+      updateConfirmedState: true,
+    });
   }
 
   function handleToggleBlock(blockId: string) {
-    const block = previewCase.blocks.find((b) => b.id === blockId);
-    if (!block) return;
-    const wasDone = record.completedBlockIds.includes(blockId);
+    const block = previewEffectiveBlocks.find((b) => b.id === blockId);
+    if (!block || block.autoMissed) return;
+    const wasDone = block.effectiveStatus === 'done';
     if (!wasDone && !isBlockTimeComplete(block, live.routineSeconds)) {
       return;
     }
     const nextBlocks = wasDone
       ? record.completedBlockIds.filter((id) => id !== blockId)
-      : [...record.completedBlockIds, blockId];
+      : Array.from(new Set([...record.completedBlockIds, blockId]));
 
     const nextLogs = { ...record.blockLogs };
     if (wasDone) {
@@ -636,7 +1683,6 @@ export default function App() {
       };
     }
 
-    // Keep prayer checks cleanly in sync when toggling a block that holds prayers
     let nextPrayers = [...record.completedPrayers];
     if (block.goals.prayers && block.goals.prayers.length > 0) {
       if (wasDone) {
@@ -660,16 +1706,22 @@ export default function App() {
   }
 
   function handleSaveAdjustment(blockId: string, log: BlockAdjustmentLog) {
+    const block = previewCase.blocks.find((b) => b.id === blockId);
     const nextLogs = {
       ...record.blockLogs,
       [blockId]: log,
     };
+    const removePrayers = new Set(block?.goals.prayers ?? []);
     persist({
       ...record,
       completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      completedPrayers:
+        removePrayers.size > 0
+          ? record.completedPrayers.filter((p) => !removePrayers.has(p))
+          : record.completedPrayers,
       blockLogs: nextLogs,
     });
-    showToast('Adjustment logged for today.');
+    showToast('Adjustment saved — schedule updated.');
   }
 
   function handleClearBlockLog(blockId: string) {
@@ -680,11 +1732,15 @@ export default function App() {
       completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
       blockLogs: nextLogs,
     });
+    showToast('Adjustment undone — restored original times.');
   }
 
   function handleToggleMissed(blockId: string) {
+    const effective = previewEffectiveBlocks.find((b) => b.id === blockId);
+    if (effective?.autoMissed) return;
     const currentlyMissed = record.blockLogs[blockId]?.status === 'missed';
     const nextLogs = { ...record.blockLogs };
+    const removePrayers = new Set(effective?.goals.prayers ?? []);
     if (currentlyMissed) {
       delete nextLogs[blockId];
     } else {
@@ -696,15 +1752,20 @@ export default function App() {
     persist({
       ...record,
       completedBlockIds: record.completedBlockIds.filter((id) => id !== blockId),
+      completedPrayers:
+        !currentlyMissed && removePrayers.size > 0
+          ? record.completedPrayers.filter((p) => !removePrayers.has(p))
+          : record.completedPrayers,
       blockLogs: nextLogs,
     });
   }
 
   function handleTogglePrayer(prayer: PrayerItemId) {
     const wasDone = record.completedPrayers.includes(prayer);
-    const ownerBlock = previewCase.blocks.find((b) =>
+    const ownerBlock = previewEffectiveBlocks.find((b) =>
       b.goals.prayers?.includes(prayer)
     );
+    if (ownerBlock?.autoMissed) return;
     if (
       !wasDone &&
       ownerBlock &&
@@ -750,6 +1811,8 @@ export default function App() {
 
   function handleConfirmReset(wipeCustomBlocks: boolean) {
     const shouldReturnToSlot = wipeCustomBlocks && record.previewMode === 'custom';
+    const clearCustomConfirm =
+      wipeCustomBlocks && record.confirmedSlotId === 'custom';
     persist({
       ...record,
       completedBlockIds: [],
@@ -757,7 +1820,11 @@ export default function App() {
       blockLogs: {},
       customBlocks: wipeCustomBlocks ? [] : record.customBlocks,
       previewMode: shouldReturnToSlot ? record.previewSlotId : record.previewMode,
+      confirmedSlotId: clearCustomConfirm ? null : record.confirmedSlotId,
     });
+    if (wipeCustomBlocks) {
+      setCustomDirty(false);
+    }
     setResetOpen(false);
     showToast(
       wipeCustomBlocks
@@ -787,10 +1854,33 @@ export default function App() {
   const showAlertsFlow = alertStage !== 'confirmed';
   const showActionRow = showDownloadBtn || showAlertsFlow || Boolean(alertNotice);
 
-  const isViewingConfirmed =
-    !isCustomMode && record.confirmedSlotId === record.previewSlotId;
+  const isViewingConfirmed = isCustomMode
+    ? record.confirmedSlotId === 'custom' && !customDirty
+    : record.confirmedSlotId === record.previewSlotId;
+  const isViewingConfirmedAndSynced =
+    isViewingConfirmed && isConfirmedSyncedOnDevice;
   const hasConfirmedAnother =
-    !isCustomMode && record.confirmedSlotId !== null && !isViewingConfirmed;
+    record.confirmedSlotId !== null && record.confirmedSlotId !== record.previewMode;
+  const customHasNoBlocks = isCustomMode && record.customBlocks.length === 0;
+  const confirmedShortLabel = record.confirmedSlotId
+    ? record.confirmedSlotId === 'custom'
+      ? 'Custom (Off-Day)'
+      : TUITION_CASES[record.confirmedSlotId].shortTime
+    : null;
+
+  // Full-screen room code lock screen gate: app opens ONLY after successful sign-in
+  if (!authReady || !cloudUid) {
+    return (
+      <LockScreen
+        isOnline={isOnline}
+        isConfigured={isFirebaseConfigured()}
+        checkingAuth={!authReady}
+        busy={cloudBusy}
+        onUnlock={handleSubmitRoomCode}
+        onRetryConnection={handleRetryConnection}
+      />
+    );
+  }
 
   return (
     <div className="flex min-h-[100dvh] flex-col">
@@ -801,6 +1891,7 @@ export default function App() {
         onOpenReport={() => setReportOpen(true)}
         onOpenReset={() => setResetOpen(true)}
         hasAnyProgress={hasAnyProgress}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <OfflineBanner />
@@ -850,7 +1941,7 @@ export default function App() {
             <div
               role="group"
               aria-label="Tuition timing options"
-              className="grid grid-cols-2 gap-2.5 sm:grid-cols-5"
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
             >
               {CASE_ORDER.map((slotId) => {
                 const meta = TUITION_CASES[slotId];
@@ -863,7 +1954,7 @@ export default function App() {
                     type="button"
                     aria-pressed={isPreviewing}
                     onClick={() => handlePreviewSlot(slotId)}
-                    className={`relative flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:px-3.5 ${
+                    className={`relative flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3.5 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:px-4 ${
                       isPreviewing
                         ? 'btn-tactile-active bg-[#FFE7EE] text-[#232030]'
                         : 'btn-tactile bg-[var(--surface)] text-[var(--ink)] hover:brightness-[0.98]'
@@ -871,7 +1962,7 @@ export default function App() {
                   >
                     <div className="flex w-full items-center justify-between gap-1.5">
                       <span className="font-display text-sm font-extrabold leading-tight whitespace-nowrap sm:text-[15px]">
-                        {meta.shortTime}
+                        {meta.name}
                       </span>
                       {isConfirmed && (
                         <span
@@ -889,18 +1980,17 @@ export default function App() {
                           : 'text-[var(--ink-muted)]'
                       }`}
                     >
-                      {meta.caseLabel} · {meta.name.replace(' Tuition', '')}
+                      {meta.shortTime}
                     </span>
                   </button>
                 );
               })}
 
-              {/* 5th option: Custom / Off-Day mode (day-only copy, master templates stay intact) */}
               <button
                 type="button"
                 aria-pressed={isCustomMode}
                 onClick={handleEnterCustomMode}
-                className={`col-span-2 flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:col-span-1 sm:px-3.5 ${
+                className={`flex min-h-[58px] min-w-0 flex-col items-start justify-center rounded-2xl px-3.5 py-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:px-4 ${
                   isCustomMode
                     ? 'btn-tactile-active bg-[#FEF3C7] text-[#232030]'
                     : 'btn-tactile bg-[var(--surface)] text-[var(--ink)] hover:brightness-[0.98]'
@@ -910,10 +2000,19 @@ export default function App() {
                   <span className="font-display text-sm font-extrabold leading-tight whitespace-nowrap sm:text-[15px]">
                     Custom
                   </span>
-                  <SlidersHorizontal
-                    className="h-3.5 w-3.5 shrink-0 opacity-75"
-                    aria-hidden="true"
-                  />
+                  {record.confirmedSlotId === 'custom' ? (
+                    <span
+                      title="Active confirmed routine"
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[#059669] text-white"
+                    >
+                      <Check className="h-2.5 w-2.5 stroke-[3]" />
+                    </span>
+                  ) : (
+                    <SlidersHorizontal
+                      className="h-3.5 w-3.5 shrink-0 opacity-75"
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
                 <span
                   className={`w-full truncate text-[11px] font-semibold leading-tight ${
@@ -922,29 +2021,19 @@ export default function App() {
                       : 'text-[var(--ink-muted)]'
                   }`}
                 >
-                  Off-Day plan
+                  Today only
                 </span>
               </button>
             </div>
 
-            {/* Confirm / Switch Row (standard slots) OR Custom / Off-Day Toolbar */}
-            {isCustomMode ? (
+            {/* Custom / Off-Day Toolbar */}
+            {isCustomMode && (
               <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border-[1.5px] border-[#D97706]/55 bg-[#FFF9EB] px-3.5 py-2.5 sm:px-4">
                 <div className="min-w-0 text-xs font-medium text-[#7C3E00]">
                   <strong className="font-bold text-[#92400E]">
                     Custom / Off-Day active
                   </strong>{' '}
                   — edits apply only to today.
-                  {record.confirmedSlotId && (
-                    <span>
-                      {' '}
-                      Push alerts stay synced to{' '}
-                      <strong className="font-bold">
-                        {TUITION_CASES[record.confirmedSlotId].shortTime}
-                      </strong>
-                      .
-                    </span>
-                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -971,50 +2060,81 @@ export default function App() {
                   </button>
                 </div>
               </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                {isViewingConfirmed ? (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border-[1.5px] border-[#059669] bg-[#DDF6EC] px-4 py-2 font-display text-xs font-extrabold text-[#065F46] sm:text-[13px]"
-                  >
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full bg-[#059669]"
-                      aria-hidden="true"
-                    />
-                    <span>✓ Active Routine · Notifications synced</span>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleConfirmRoutine}
-                    className="btn-tactile inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#059669] px-4 py-2.5 font-display text-xs font-extrabold text-white hover:brightness-[1.04] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:w-auto sm:px-5 sm:text-[13px]"
-                  >
-                    {hasConfirmedAnother ? (
-                      <>
-                        <RefreshCw className="h-4 w-4 shrink-0" />
-                        <span>Switch Routine to {previewCase.shortTime}</span>
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 className="h-4 w-4 shrink-0" />
-                        <span>Confirm This Routine for Today</span>
-                      </>
-                    )}
-                  </button>
-                )}
-
-                {hasConfirmedAnother && record.confirmedSlotId && (
-                  <span className="text-xs font-medium text-[var(--ink-muted)]">
-                    Previewing {previewCase.shortTime} · Currently synced to{' '}
-                    <strong className="font-bold text-[var(--ink)]">
-                      {TUITION_CASES[record.confirmedSlotId].shortTime}
-                    </strong>
-                  </span>
-                )}
-              </div>
             )}
+
+            {/* Shared Confirm / Switch / Active Routine Row (works identically for Case A–D and Custom) */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              {isViewingConfirmedAndSynced ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl border-[1.5px] border-[#059669] bg-[#DDF6EC] px-4 py-2 font-display text-xs font-extrabold text-[#065F46] sm:text-[13px]"
+                >
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full bg-[#059669]"
+                    aria-hidden="true"
+                  />
+                  <span>✓ Active Routine · Notifications synced</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={confirmingRoutine || customHasNoBlocks}
+                  onClick={() => void handleConfirmRoutine()}
+                  className="btn-tactile inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#059669] px-4 py-2.5 font-display text-xs font-extrabold text-white hover:brightness-[1.04] disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] sm:w-auto sm:px-5 sm:text-[13px]"
+                >
+                  {confirmingRoutine ? (
+                    <>
+                      <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                      <span>Confirming...</span>
+                    </>
+                  ) : hasConfirmedAnother ? (
+                    <>
+                      <RefreshCw className="h-4 w-4 shrink-0" />
+                      <span>
+                        Switch Routine to{' '}
+                        {isCustomMode ? 'Custom (Off-Day)' : previewCase.shortTime}
+                      </span>
+                    </>
+                  ) : isViewingConfirmed && !isConfirmedSyncedOnDevice ? (
+                    <>
+                      <RefreshCw className="h-4 w-4 shrink-0" />
+                      <span>
+                        {!isOnline ? 'Offline · Sync Pending' : 'Sync Notifications'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>Confirm This Routine for Today</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {customHasNoBlocks ? (
+                <span className="text-xs font-medium text-[#92400E]">
+                  Add at least one block first to confirm your Custom routine.
+                </span>
+              ) : isViewingConfirmed && scheduleError ? (
+                <span role="alert" className="text-xs font-medium text-[#9F1239]">
+                  {scheduleError}
+                </span>
+              ) : hasConfirmedAnother && confirmedShortLabel ? (
+                <span className="text-xs font-medium text-[var(--ink-muted)]">
+                  Previewing{' '}
+                  {isCustomMode ? 'Custom (Off-Day)' : previewCase.shortTime} ·
+                  Currently synced to{' '}
+                  <strong className="font-bold text-[var(--ink)]">
+                    {confirmedShortLabel}
+                  </strong>
+                </span>
+              ) : isCustomMode && customDirty ? (
+                <span className="text-xs font-medium text-[#92400E]">
+                  Custom blocks changed — tap Confirm to re-sync reminders.
+                </span>
+              ) : null}
+            </div>
           </section>
 
           {/* 2. Dominant Anchor: Right Now Live Block + Mascot Buddy */}
@@ -1023,19 +2143,18 @@ export default function App() {
             live={live}
             activeCase={previewCase}
             totals={totals}
-            completedBlockIds={record.completedBlockIds}
+            effectiveBlocks={previewEffectiveBlocks}
             onToggleBlock={handleToggleBlock}
             onJumpToBlock={handleJumpToBlock}
           />
 
           {/* 3. Daily Goals Strip */}
-          <DailyGoalsStrip totals={totals} />
+          <DailyGoalsStrip totals={totals} targets={targets} />
 
           {/* 4. Compact 24-Hour Day Timeline */}
           <DayRibbon
-            blocks={previewCase.blocks}
+            blocks={previewEffectiveBlocks}
             routineSeconds={live.routineSeconds}
-            completedBlockIds={record.completedBlockIds}
             activeBlockId={live.currentBlock?.id ?? null}
             onJumpToBlock={handleJumpToBlock}
           />
@@ -1043,12 +2162,12 @@ export default function App() {
           {/* 5. Bordered Timetable Checklist */}
           <TimetableList
             activeCase={previewCase}
+            blocks={previewEffectiveBlocks}
             isCustomMode={isCustomMode}
             routineSeconds={live.routineSeconds}
             activeBlockId={live.currentBlock?.id ?? null}
             nextBlockId={live.nextBlock?.id ?? null}
             secondsLeftInActive={live.secondsLeft}
-            completedBlockIds={record.completedBlockIds}
             completedPrayers={record.completedPrayers}
             blockLogs={record.blockLogs}
             highlightedBlockId={highlightedBlockId}
@@ -1057,7 +2176,9 @@ export default function App() {
             onOpenAdjust={(block) => setAdjustingBlock(block)}
             onToggleMissed={handleToggleMissed}
             onEditCustomBlock={(block) => {
-              setEditingCustomBlock(block);
+              const base =
+                record.customBlocks.find((b) => b.id === block.id) ?? block;
+              setEditingCustomBlock(base);
               setCustomModalOpen(true);
             }}
             onDeleteCustomBlock={handleDeleteCustomBlock}
@@ -1104,25 +2225,54 @@ export default function App() {
         dateKey={todayKey}
         dateLabel={friendlyDate}
         activeCase={previewCase}
-        completedBlockIds={record.completedBlockIds}
-        blockLogs={record.blockLogs}
+        blocks={previewEffectiveBlocks}
+        totals={totals}
         onClose={() => setReportOpen(false)}
       />
 
-      {toastMessage && (
+      <SettingsModal
+        open={settingsOpen}
+        uid={cloudUid}
+        isOnline={isOnline}
+        tone={tone}
+        syncStatus={cloudStatus}
+        lastSyncedAt={cloudLastSyncedAt}
+        syncError={cloudError}
+        busy={cloudBusy}
+        onClose={() => setSettingsOpen(false)}
+        onSelectTone={handleSelectTone}
+        onSyncNow={handleSyncNow}
+        onSignOut={handleSignOutCloud}
+      />
+
+      {toast && (
         <div
           role="status"
           aria-live="polite"
           className="safe-b pointer-events-none fixed inset-x-0 bottom-4 z-50 flex justify-center px-4"
         >
-          <div className="pointer-events-auto flex max-w-md items-center gap-2.5 rounded-2xl border-[1.5px] border-[#059669] bg-[#DDF6EC] px-4 py-3 text-xs font-bold text-[#065F46] shadow-[0_6px_0_rgba(6,95,70,0.14)] sm:text-[13px]">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>{toastMessage}</span>
+          <div
+            className={`pointer-events-auto flex max-w-md items-center gap-2.5 rounded-2xl border-[1.5px] px-4 py-3 text-xs font-bold sm:text-[13px] ${
+              toast.tone === 'error'
+                ? 'border-[#BE123C] bg-[#FFE7EE] text-[#9F1239] shadow-[0_6px_0_rgba(159,18,57,0.14)]'
+                : 'border-[#059669] bg-[#DDF6EC] text-[#065F46] shadow-[0_6px_0_rgba(6,95,70,0.14)]'
+            }`}
+          >
+            {toast.tone === 'error' ? (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            )}
+            <span>{toast.message}</span>
             <button
               type="button"
               aria-label="Dismiss notification"
-              onClick={() => setToastMessage(null)}
-              className="ml-1 inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[#065F46] hover:bg-[#059669]/10"
+              onClick={() => setToast(null)}
+              className={`ml-1 inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg ${
+                toast.tone === 'error'
+                  ? 'text-[#9F1239] hover:bg-[#BE123C]/10'
+                  : 'text-[#065F46] hover:bg-[#059669]/10'
+              }`}
             >
               <X className="h-3.5 w-3.5" />
             </button>

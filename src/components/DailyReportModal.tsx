@@ -7,43 +7,30 @@ import {
   X,
 } from 'lucide-react';
 import {
-  RoutineBlock,
+  DayGoalTotals,
+  EffectiveRoutineBlock,
   TuitionCaseMeta,
   formatDuration,
   formatTime12,
 } from '../data/schedule';
-import { BlockAdjustmentLog, BlockLogStatus } from '../lib/storage';
 
 interface DailyReportModalProps {
   open: boolean;
   dateKey: string;
   dateLabel: string;
   activeCase: TuitionCaseMeta;
-  completedBlockIds: string[];
-  blockLogs: Record<string, BlockAdjustmentLog>;
+  blocks: EffectiveRoutineBlock[];
+  totals: DayGoalTotals;
   onClose: () => void;
 }
 
 const SECTION_NAME: Record<'morning' | 'day' | 'evening', string> = {
   morning: 'Morning',
   day: 'Day & Tuition',
-  evening: 'Evening & Sleep',
+  evening: 'Evening & Night',
 };
 
-function getEffectiveStatus(
-  blockId: string,
-  completedBlockIds: string[],
-  blockLogs: Record<string, BlockAdjustmentLog>
-): BlockLogStatus | 'unlogged' {
-  const logged = blockLogs[blockId]?.status;
-  if (logged === 'adjusted' || logged === 'missed' || logged === 'done') {
-    return logged;
-  }
-  if (completedBlockIds.includes(blockId)) return 'done';
-  return 'unlogged';
-}
-
-function formatShift(shiftMins: number | undefined): string | null {
+function formatShift(shiftMins: number): string | null {
   if (!shiftMins) return null;
   if (shiftMins > 0) return `+${formatDuration(shiftMins)}`;
   return `−${formatDuration(Math.abs(shiftMins))}`;
@@ -54,20 +41,22 @@ export function DailyReportModal({
   dateKey,
   dateLabel,
   activeCase,
-  completedBlockIds,
-  blockLogs,
+  blocks,
+  totals,
   onClose,
 }: DailyReportModalProps) {
   const [copied, setCopied] = useState(false);
 
   const report = useMemo(() => {
-    const blocks = activeCase.blocks;
     let doneCount = 0;
     let adjustedCount = 0;
     let missedCount = 0;
     let unloggedCount = 0;
 
-    const sectionSlips: Record<'morning' | 'day' | 'evening', { adjusted: number; missed: number }> = {
+    const sectionSlips: Record<
+      'morning' | 'day' | 'evening',
+      { adjusted: number; missed: number }
+    > = {
       morning: { adjusted: 0, missed: 0 },
       day: { adjusted: 0, missed: 0 },
       evening: { adjusted: 0, missed: 0 },
@@ -75,26 +64,32 @@ export function DailyReportModal({
 
     let totalShiftMins = 0;
     const diffs: Array<{
-      block: RoutineBlock;
-      status: 'adjusted' | 'missed';
-      log?: BlockAdjustmentLog;
+      block: EffectiveRoutineBlock;
+      kind: 'adjusted' | 'missed' | 'cascaded';
     }> = [];
 
     for (const block of blocks) {
-      const status = getEffectiveStatus(block.id, completedBlockIds, blockLogs);
-      if (status === 'done') {
+      const timeChanged =
+        block.start !== block.plannedStart || block.end !== block.plannedEnd;
+      if (block.effectiveStatus === 'done') {
         doneCount += 1;
-      } else if (status === 'adjusted') {
+        if (timeChanged) {
+          diffs.push({ block, kind: 'cascaded' });
+        }
+      } else if (block.effectiveStatus === 'adjusted') {
         adjustedCount += 1;
         sectionSlips[block.section].adjusted += 1;
-        totalShiftMins += blockLogs[block.id]?.durationShiftMins ?? 0;
-        diffs.push({ block, status: 'adjusted', log: blockLogs[block.id] });
-      } else if (status === 'missed') {
+        totalShiftMins += block.durationMins - block.plannedDurationMins;
+        diffs.push({ block, kind: 'adjusted' });
+      } else if (block.effectiveStatus === 'missed') {
         missedCount += 1;
         sectionSlips[block.section].missed += 1;
-        diffs.push({ block, status: 'missed', log: blockLogs[block.id] });
+        diffs.push({ block, kind: 'missed' });
       } else {
         unloggedCount += 1;
+        if (timeChanged) {
+          diffs.push({ block, kind: 'cascaded' });
+        }
       }
     }
 
@@ -112,9 +107,9 @@ export function DailyReportModal({
     if (adjustedCount === 0 && missedCount === 0) {
       if (doneCount === 0) {
         patternSummary =
-          'No deviations logged yet today. Mark blocks Done, Adjusted, or Missed as your day unfolds.';
+          'No deviations logged yet today. Mark tasks Done, Adjusted, or Missed as your day unfolds.';
       } else {
-        patternSummary = `Clean run so far — ${doneCount} of ${blocks.length} blocks completed on plan with zero slips.`;
+        patternSummary = `Clean run so far — ${doneCount} of ${blocks.length} tasks completed on plan.`;
       }
     } else {
       const details: string[] = [];
@@ -124,31 +119,37 @@ export function DailyReportModal({
       if (totalShiftMins !== 0) {
         patternSummary +=
           totalShiftMins > 0
-            ? ` Net duration shift: +${formatDuration(totalShiftMins)} longer than planned.`
-            : ` Net duration shift: −${formatDuration(Math.abs(totalShiftMins))} shorter than planned.`;
+            ? ` Net shift: +${formatDuration(totalShiftMins)}.`
+            : ` Net shift: −${formatDuration(Math.abs(totalShiftMins))}.`;
       }
     }
 
     const lines: string[] = [
       `Daybook Daily Report — ${dateLabel} (${dateKey})`,
-      `Plan: ${activeCase.caseLabel === 'Custom' ? 'Custom / Off-Day' : `${activeCase.caseLabel} (${activeCase.shortTime})`}`,
-      `Summary: ${doneCount} Done · ${adjustedCount} Adjusted · ${missedCount} Missed · ${unloggedCount} Unlogged`,
+      `Plan: ${activeCase.name}`,
+      `Summary: ${doneCount} Done · ${adjustedCount} Adjusted · ${missedCount} Missed · ${unloggedCount} Left`,
+      `Goals: NEET ${formatDuration(totals.neetMins)} · Boards ${formatDuration(totals.boardsMins)} · Total Study ${formatDuration(totals.totalStudyMins)} · Prayers ${totals.prayersDone}/5`,
       `Pattern: ${patternSummary}`,
     ];
 
     if (diffs.length > 0) {
       lines.push('', 'Planned vs Actual:');
-      for (const item of diffs) {
-        const plannedTime = `${formatTime12(item.block.start)}–${formatTime12(item.block.end)}`;
-        if (item.status === 'missed') {
-          lines.push(`- [Missed] ${plannedTime} ${item.block.title}`);
-        } else {
-          const actualTime = `${formatTime12(item.log?.actualStart || item.block.start)}–${formatTime12(item.log?.actualEnd || item.block.end)}`;
-          const actualTitle = item.log?.actualTitle || item.block.title;
-          const shift = formatShift(item.log?.durationShiftMins);
-          const note = item.log?.note ? ` — Note: ${item.log.note}` : '';
+      for (const { block, kind } of diffs) {
+        const plannedTime = `${formatTime12(block.plannedStart)}–${formatTime12(block.plannedEnd)}`;
+        if (kind === 'missed') {
+          const reason = block.autoMissed ? ' (used up by earlier shift)' : '';
+          lines.push(`- [Missed] ${plannedTime} ${block.plannedTitle}${reason}`);
+        } else if (kind === 'cascaded') {
+          const actualTime = `${formatTime12(block.start)}–${formatTime12(block.end)}`;
           lines.push(
-            `- [Adjusted] Planned: ${plannedTime} ${item.block.title} | Actual: ${actualTime} ${actualTitle}${shift ? ` (${shift})` : ''}${note}`
+            `- [Shifted] ${block.plannedTitle}: ${plannedTime} -> ${actualTime}`
+          );
+        } else {
+          const actualTime = `${formatTime12(block.start)}–${formatTime12(block.end)}`;
+          const shift = formatShift(block.durationMins - block.plannedDurationMins);
+          const note = block.actualNote ? ` — Note: ${block.actualNote}` : '';
+          lines.push(
+            `- [Adjusted] Planned: ${plannedTime} ${block.plannedTitle} | Actual: ${actualTime} ${block.title}${shift ? ` (${shift})` : ''}${note}`
           );
         }
       }
@@ -163,7 +164,7 @@ export function DailyReportModal({
       diffs,
       shareText: lines.join('\n'),
     };
-  }, [activeCase, completedBlockIds, blockLogs, dateKey, dateLabel]);
+  }, [activeCase, blocks, totals, dateKey, dateLabel]);
 
   if (!open) return null;
 
@@ -258,13 +259,16 @@ export function DailyReportModal({
             </div>
           </div>
 
-          {/* Brief Pattern Summary */}
+          {/* Deduplicated Goal Totals */}
           <div className="rounded-2xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-4 py-3">
             <p className="font-display text-xs font-extrabold uppercase tracking-wider text-[var(--ink-muted)]">
               Pattern Summary
             </p>
             <p className="mt-1 text-sm font-medium leading-relaxed text-[var(--ink)]">
               {report.patternSummary}
+            </p>
+            <p className="mt-2 font-mono text-xs font-semibold text-[var(--ink-muted)] tabular-nums">
+              NEET {formatDuration(totals.neetMins)} · Boards {formatDuration(totals.boardsMins)} · Total study {formatDuration(totals.totalStudyMins)}
             </p>
           </div>
 
@@ -284,18 +288,18 @@ export function DailyReportModal({
             {report.diffs.length === 0 ? (
               <div className="mt-2.5 flex items-center gap-2.5 rounded-2xl border-[1.5px] border-dashed border-[var(--border-strong)] bg-[var(--paper-soft)] px-4 py-4 text-sm font-medium text-[var(--ink-muted)]">
                 <Check className="h-4 w-4 shrink-0 text-[#059669]" />
-                <span>
-                  Every logged block matched today’s plan so far.
-                </span>
+                <span>Every task matched today’s plan so far.</span>
               </div>
             ) : (
               <ul className="mt-2.5 space-y-2.5">
-                {report.diffs.map(({ block, status, log }) => {
-                  const plannedRange = `${formatTime12(block.start)} – ${formatTime12(block.end)}`;
-                  const actualRange = `${formatTime12(log?.actualStart || block.start)} – ${formatTime12(log?.actualEnd || block.end)}`;
-                  const actualTitle = log?.actualTitle || block.title;
-                  const shift = formatShift(log?.durationShiftMins);
-                  const isMissed = status === 'missed';
+                {report.diffs.map(({ block, kind }) => {
+                  const plannedRange = `${formatTime12(block.plannedStart)} – ${formatTime12(block.plannedEnd)}`;
+                  const actualRange = `${formatTime12(block.start)} – ${formatTime12(block.end)}`;
+                  const shift = formatShift(
+                    block.durationMins - block.plannedDurationMins
+                  );
+                  const isMissed = kind === 'missed';
+                  const isCascaded = kind === 'cascaded';
 
                   return (
                     <li
@@ -303,16 +307,28 @@ export function DailyReportModal({
                       className={`rounded-2xl border-[1.5px] p-3.5 ${
                         isMissed
                           ? 'border-[#E11D48]/45 bg-[#FFE7EE]/55'
-                          : 'border-[#D97706]/45 bg-[#FFF1D4]/60'
+                          : isCascaded
+                            ? 'border-[var(--border-strong)] bg-[var(--paper-soft)]'
+                            : 'border-[#D97706]/45 bg-[#FFF1D4]/60'
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span
                           className={`font-display text-[11px] font-extrabold uppercase tracking-wider ${
-                            isMissed ? 'text-[#9F1239]' : 'text-[#92400E]'
+                            isMissed
+                              ? 'text-[#9F1239]'
+                              : isCascaded
+                                ? 'text-[var(--ink-muted)]'
+                                : 'text-[#92400E]'
                           }`}
                         >
-                          {isMissed ? 'Missed' : 'Adjusted'}
+                          {isMissed
+                            ? block.autoMissed
+                              ? 'Missed · Used up'
+                              : 'Missed'
+                            : isCascaded
+                              ? 'Shifted'
+                              : 'Adjusted'}
                         </span>
                         {!isMissed && shift && (
                           <span className="font-mono text-[11px] font-bold text-[#92400E] tabular-nums">
@@ -327,7 +343,7 @@ export function DailyReportModal({
                           <span className="font-mono tabular-nums">
                             {plannedRange}
                           </span>{' '}
-                          · {block.title}
+                          · {block.plannedTitle}
                         </p>
                         {!isMissed && (
                           <p className="font-semibold text-[var(--ink)]">
@@ -335,15 +351,15 @@ export function DailyReportModal({
                             <span className="font-mono tabular-nums">
                               {actualRange}
                             </span>{' '}
-                            · {actualTitle}
+                            · {block.title}
                           </p>
                         )}
-                        {log?.note && (
+                        {block.actualNote && (
                           <p className="pt-0.5 text-[var(--ink)]">
                             <span className="font-semibold text-[var(--ink-muted)]">
                               Note:
                             </span>{' '}
-                            “{log.note}”
+                            “{block.actualNote}”
                           </p>
                         )}
                       </div>

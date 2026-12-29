@@ -3,8 +3,10 @@ import { CalendarPlus, X } from 'lucide-react';
 import {
   CATEGORY_META,
   CategoryId,
+  DAY_END_MINUTE,
   RoutineBlock,
-  getOffsetFromRoutineStart,
+  parseEndMinutes,
+  parseTimeToMinutes,
 } from '../data/schedule';
 
 interface CustomBlockModalProps {
@@ -27,7 +29,7 @@ const CATEGORY_OPTIONS: CategoryId[] = [
 const SECTION_OPTIONS: Array<{ value: 'morning' | 'day' | 'evening'; label: string }> = [
   { value: 'morning', label: 'Morning' },
   { value: 'day', label: 'Day & Tuition' },
-  { value: 'evening', label: 'Evening & Sleep' },
+  { value: 'evening', label: 'Evening & Night' },
 ];
 
 export function CustomBlockModal({
@@ -41,7 +43,7 @@ export function CustomBlockModal({
   const [section, setSection] = useState<'morning' | 'day' | 'evening'>('day');
   const [start, setStart] = useState('10:00');
   const [end, setEnd] = useState('11:30');
-  const [note, setNote] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -51,15 +53,14 @@ export function CustomBlockModal({
       setSection(editingBlock.section);
       setStart(editingBlock.start);
       setEnd(editingBlock.end);
-      setNote(editingBlock.note || '');
     } else {
       setTitle('');
       setCategory('boards');
       setSection('day');
       setStart('10:00');
       setEnd('11:30');
-      setNote('');
     }
+    setValidationError(null);
   }, [open, editingBlock]);
 
   if (!open) return null;
@@ -69,22 +70,22 @@ export function CustomBlockModal({
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return;
 
-    const startOffset = getOffsetFromRoutineStart(start);
-    let endOffset = getOffsetFromRoutineStart(end);
-    if (endOffset <= startOffset) {
-      endOffset += 1440;
+    const startMins = Math.max(0, Math.min(DAY_END_MINUTE - 1, parseTimeToMinutes(start)));
+    const endMins = parseEndMinutes(end, startMins);
+    if (endMins <= startMins || endMins > DAY_END_MINUTE) {
+      setValidationError('End time must be after start time (up to 12:00 AM).');
+      return;
     }
-    const durationMins = endOffset - startOffset;
+    const durationMins = endMins - startMins;
 
     const block: RoutineBlock = {
       id: editingBlock?.id || `custom-${Date.now().toString(36)}`,
       section,
       start,
-      end,
-      startOffset,
+      end: endMins === DAY_END_MINUTE ? '00:00' : end,
+      startOffset: startMins,
       durationMins,
       title: trimmedTitle,
-      note: note.trim() || undefined,
       category,
       goals: {
         neetMins: category === 'neet' ? durationMins : undefined,
@@ -121,7 +122,7 @@ export function CustomBlockModal({
                 {editingBlock ? 'Edit Custom Block' : 'Add Custom Block'}
               </h3>
               <p className="mt-0.5 text-xs font-medium text-[var(--ink-muted)]">
-                Only affects today’s Custom / Off-Day schedule.
+                Applies only to today’s Custom schedule.
               </p>
             </div>
           </div>
@@ -142,7 +143,7 @@ export function CustomBlockModal({
               htmlFor="cb-title"
               className="block text-xs font-bold text-[var(--ink)]"
             >
-              Block title
+              Task name
             </label>
             <input
               id="cb-title"
@@ -150,7 +151,7 @@ export function CustomBlockModal({
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Extra Physics Mock Test"
+              placeholder="e.g., Extra Physics Revision"
               className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3.5 py-2.5 text-sm font-medium text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
             />
           </div>
@@ -213,7 +214,10 @@ export function CustomBlockModal({
                 type="time"
                 required
                 value={start}
-                onChange={(e) => setStart(e.target.value)}
+                onChange={(e) => {
+                  setStart(e.target.value);
+                  setValidationError(null);
+                }}
                 className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3 py-2 font-mono text-sm font-semibold text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
               />
             </div>
@@ -222,39 +226,27 @@ export function CustomBlockModal({
                 htmlFor="cb-end"
                 className="block text-xs font-bold text-[var(--ink)]"
               >
-                End time
+                End (00:00 = 12 AM)
               </label>
               <input
                 id="cb-end"
                 type="time"
                 required
                 value={end}
-                onChange={(e) => setEnd(e.target.value)}
+                onChange={(e) => {
+                  setEnd(e.target.value);
+                  setValidationError(null);
+                }}
                 className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3 py-2 font-mono text-sm font-semibold text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
               />
             </div>
           </div>
 
-          <div>
-            <label
-              htmlFor="cb-note"
-              className="block text-xs font-bold text-[var(--ink)]"
-            >
-              Note{' '}
-              <span className="font-medium text-[var(--ink-muted)]">
-                (optional)
-              </span>
-            </label>
-            <input
-              id="cb-note"
-              type="text"
-              maxLength={120}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Optional short detail"
-              className="mt-1.5 w-full rounded-xl border-[1.5px] border-[var(--border-strong)] bg-[var(--paper)] px-3.5 py-2.5 text-sm font-medium text-[var(--ink)] focus:border-[var(--ink)] focus:outline-none"
-            />
-          </div>
+          {validationError && (
+            <p role="alert" className="text-xs font-semibold text-[#9F1239]">
+              {validationError}
+            </p>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button

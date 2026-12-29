@@ -5,6 +5,7 @@ import {
   TUITION_CASES,
   getRoutineDateKey,
 } from '../data/schedule';
+import { migrateLegacyViewMode, type SchedulableBlockPayload } from './storage';
 
 /**
  * Uses VITE_ONESIGNAL_APP_ID from Netlify env vars when set (non-empty),
@@ -138,7 +139,6 @@ export async function ensureRootServiceWorker(): Promise<ServiceWorkerRegistrati
  * Single-shot OneSignal v16 initializer.
  * Uses scope '/' + OneSignalSDKWorker.js (which also imports /sw-pwa.js) so
  * there is zero competition between two root service workers.
- * Safely resolves to null on ad-blocker / Incognito / timeout / offline.
  */
 export function initOneSignal(): Promise<OneSignalInstance | null> {
   if (typeof window === 'undefined' || !isOneSignalConfigured()) {
@@ -194,7 +194,6 @@ export function initOneSignal(): Promise<OneSignalInstance | null> {
             resolve(initializedInstance);
           } catch (err) {
             logInfo('OneSignal.init() error (may already be initialized or blocked):', err);
-            // If init threw because it was already initialized, recover instance
             if (window.OneSignal) {
               initializedInstance = window.OneSignal;
               resolve(window.OneSignal);
@@ -216,7 +215,6 @@ export function initOneSignal(): Promise<OneSignalInstance | null> {
     return null;
   });
 
-  // Always guarantee a root SW registration even if OneSignal CDN fails silently
   void initPromise.then((os) => {
     if (!os) {
       void ensureRootServiceWorker();
@@ -240,7 +238,6 @@ export async function subscribeOneSignalAlerts(): Promise<{
 
   logInfo('Starting alert enable flow. Current Notification.permission:', Notification.permission);
 
-  // Try OneSignal first, strictly bounded by a 4-second timeout
   const os = await initOneSignal();
 
   if (os) {
@@ -290,7 +287,6 @@ export async function subscribeOneSignalAlerts(): Promise<{
     }
   }
 
-  // Fallback to native browser Notification API (ad-blocker, Incognito, slow CDN)
   try {
     await ensureRootServiceWorker();
     logInfo('Requesting permission via native Notification.requestPermission()...');
@@ -326,42 +322,29 @@ export function getAlertMessageForCategory(category: CategoryId): string {
     case 'tuition':
       return 'Time for tuition!';
     case 'server':
-      return 'Server work starts now!';
+      return 'Night Sync starts now!';
     case 'break':
-      return 'Time for a break & meal!';
+      return 'Time for a break!';
     case 'sleep':
-      return 'Time to rest and sleep!';
+      return 'Time to rest!';
   }
 }
 
-export type RoutineTagSlug = 'case_a' | 'case_b' | 'case_c' | 'case_d';
+export type RoutineTagSlug = 'morning' | 'afternoon' | 'custom';
 
-const SLOT_TO_TAG_SLUG: Record<CaseId, RoutineTagSlug> = {
-  caseA: 'case_a',
-  caseB: 'case_b',
-  caseC: 'case_c',
-  caseD: 'case_d',
+export type RoutineSlotOrCustom = CaseId | 'custom';
+
+const ROUTINE_FRIENDLY_LABELS: Record<RoutineSlotOrCustom, string> = {
+  morning: 'Morning Tuition (11:30 AM)',
+  afternoon: 'Afternoon Tuition (2:30 PM)',
+  custom: 'Custom',
 };
 
-const SLUG_TO_SLOT: Record<RoutineTagSlug, CaseId> = {
-  case_a: 'caseA',
-  case_b: 'caseB',
-  case_c: 'caseC',
-  case_d: 'caseD',
-};
-
-const ROUTINE_FRIENDLY_LABELS: Record<CaseId, string> = {
-  caseA: 'Morning (10:00 AM)',
-  caseB: 'Late Morning (11:30 AM)',
-  caseC: 'Afternoon (2:30 PM)',
-  caseD: 'Evening (5:30 PM)',
-};
-
-export function toRoutineTagSlug(slotId: CaseId): RoutineTagSlug {
-  return SLOT_TO_TAG_SLUG[slotId];
+export function toRoutineTagSlug(slotId: RoutineSlotOrCustom): RoutineTagSlug {
+  return slotId;
 }
 
-export function getRoutineFriendlyLabel(slotId: CaseId): string {
+export function getRoutineFriendlyLabel(slotId: RoutineSlotOrCustom): string {
   return ROUTINE_FRIENDLY_LABELS[slotId];
 }
 
@@ -369,20 +352,9 @@ function logRoutineSync(...args: unknown[]): void {
   console.info('[RoutineSync]', ...args);
 }
 
-function normalizeSlotInput(slotId: string | null): CaseId | null {
+function normalizeSlotInput(slotId: string | null): RoutineSlotOrCustom | null {
   if (!slotId || slotId === 'none' || slotId === 'unconfirmed') return null;
-  if (
-    slotId === 'caseA' ||
-    slotId === 'caseB' ||
-    slotId === 'caseC' ||
-    slotId === 'caseD'
-  ) {
-    return slotId;
-  }
-  if (slotId in SLUG_TO_SLOT) {
-    return SLUG_TO_SLOT[slotId as RoutineTagSlug];
-  }
-  return null;
+  return migrateLegacyViewMode(slotId);
 }
 
 function getLocalTimeZoneName(): string {
@@ -393,19 +365,32 @@ function getLocalTimeZoneName(): string {
   }
 }
 
+export function getLocalTimezoneOffsetString(): string {
+  try {
+    const offsetMins = -new Date().getTimezoneOffset();
+    const sign = offsetMins >= 0 ? '+' : '-';
+    const abs = Math.abs(offsetMins);
+    const hours = String(Math.floor(abs / 60)).padStart(2, '0');
+    const mins = String(abs % 60).padStart(2, '0');
+    return `${sign}${hours}:${mins}`;
+  } catch {
+    return '+00:00';
+  }
+}
+
 export function buildRoutineTags(
-  slot: CaseId,
+  slot: RoutineSlotOrCustom,
   nextBlock: RoutineBlock | null,
   endedBlock?: RoutineBlock | null
 ): Record<string, string> {
-  const meta = TUITION_CASES[slot];
   const tags: Record<string, string> = {
-    active_routine: SLOT_TO_TAG_SLUG[slot],
+    active_routine: toRoutineTagSlug(slot),
     active_routine_date: getRoutineDateKey(new Date()),
     active_routine_label: ROUTINE_FRIENDLY_LABELS[slot],
     tuition_case: slot,
-    tuition_slot: meta.caseLabel,
-    tuition_time: meta.shortTime,
+    tuition_slot: slot === 'custom' ? 'Custom' : TUITION_CASES[slot].caseLabel,
+    tuition_time:
+      slot === 'custom' ? 'Custom' : TUITION_CASES[slot].shortTime,
   };
   if (nextBlock) {
     tags.next_block = nextBlock.title;
@@ -420,17 +405,12 @@ export function buildRoutineTags(
   return tags;
 }
 
-/**
- * Source-of-truth OneSignal Data Tag sync for the user's confirmed daily routine.
- * Runs ONLY after verifying OneSignal is initialized.
- * Overwrites `active_routine` immediately so old-slot alerts stop cleanly.
- */
 export function syncConfirmedRoutineTags(
   slotId: string | null,
   dateKey?: string
 ): boolean {
   const resolvedSlot = normalizeSlotInput(slotId);
-  const activeRoutine = resolvedSlot ? SLOT_TO_TAG_SLUG[resolvedSlot] : 'none';
+  const activeRoutine = resolvedSlot ? toRoutineTagSlug(resolvedSlot) : 'none';
   const activeRoutineDate = dateKey ?? getRoutineDateKey(new Date());
   const activeRoutineLabel = resolvedSlot
     ? ROUTINE_FRIENDLY_LABELS[resolvedSlot]
@@ -477,39 +457,87 @@ export function getOneSignalSubscriptionId(): string | undefined {
 
 export interface ServerScheduleResult {
   ok: boolean;
+  status?: number;
   scheduledIds: string[];
   cancelledCount: number;
+  futureCount?: number;
+  missingSubscriptionId?: boolean;
   error?: string;
+  oneSignalStatus?: number;
+  oneSignalResponse?: unknown;
+  failures?: unknown;
 }
 
 /**
- * Calls the Netlify Serverless Function to cancel previously scheduled alerts
- * and schedule fresh OneSignal push notifications for the confirmed routine.
- * Gracefully degrades when offline or running outside Netlify.
+ * Calls the Netlify Serverless Function to cancel THIS device's previously
+ * scheduled alerts and schedule fresh OneSignal push notifications for
+ * today's final cascaded block list (Morning, Afternoon, or Custom, with
+ * adjustments applied and missed/auto-missed blocks excluded).
  */
 export async function scheduleRoutineOnServer(params: {
-  slotId: CaseId | null;
+  slotId: RoutineSlotOrCustom | null;
   dateKey: string;
   previousNotificationIds: string[];
+  blocks?: SchedulableBlockPayload[];
 }): Promise<ServerScheduleResult> {
-  const slotSlug = params.slotId ? SLOT_TO_TAG_SLUG[params.slotId] : null;
+  const isCustom = params.slotId === 'custom';
+  const slotSlug = params.slotId ? toRoutineTagSlug(params.slotId) : null;
+  const routineType = params.slotId
+    ? isCustom
+      ? 'custom'
+      : 'standard'
+    : null;
   const subscriptionId = getOneSignalSubscriptionId();
   const timezone = getLocalTimeZoneName();
+  const timezoneOffset = getLocalTimezoneOffsetString();
 
-  const body = {
+  if (slotSlug !== null && !subscriptionId) {
+    const errorMsg =
+      'Push alerts are not enabled on this device yet. Tap "Enable Alerts" first to schedule closed-app notifications.';
+    logRoutineSync('Aborted scheduling — missing OneSignal subscriptionId:', {
+      slotId: slotSlug,
+      dateKey: params.dateKey,
+    });
+    return {
+      ok: false,
+      missingSubscriptionId: true,
+      scheduledIds: [],
+      cancelledCount: 0,
+      futureCount: 0,
+      error: errorMsg,
+    };
+  }
+
+  const finalBlocks: SchedulableBlockPayload[] | undefined = params.blocks
+    ? params.blocks.map((block) => ({
+        id: block.id,
+        title: block.title,
+        start: block.start,
+        end: block.end,
+        category: block.category,
+      }))
+    : undefined;
+
+  const body: Record<string, unknown> = {
     slotId: slotSlug,
+    routineType,
     dateKey: params.dateKey,
-    subscriptionId,
+    ...(subscriptionId ? { subscriptionId } : {}),
     previousNotificationIds: params.previousNotificationIds,
     timezone,
+    timezoneOffset,
+    ...(finalBlocks !== undefined ? { blocks: finalBlocks } : {}),
   };
 
   logRoutineSync('Calling /.netlify/functions/schedule-routine:', {
     slotId: slotSlug,
+    routineType,
     dateKey: params.dateKey,
     hasSubscriptionId: Boolean(subscriptionId),
     cancellingCount: params.previousNotificationIds.length,
+    blocksCount: finalBlocks?.length ?? 0,
     timezone,
+    timezoneOffset,
   });
 
   try {
@@ -521,7 +549,7 @@ export async function scheduleRoutineOnServer(params: {
         },
         body: JSON.stringify(body),
       }),
-      12000,
+      15000,
       'schedule-routine function'
     );
 
@@ -529,43 +557,74 @@ export async function scheduleRoutineOnServer(params: {
       ok?: unknown;
       scheduledIds?: unknown;
       cancelledCount?: unknown;
+      futureCount?: unknown;
       error?: unknown;
+      oneSignalStatus?: unknown;
+      oneSignalResponse?: unknown;
+      failures?: unknown;
     };
-
-    if (!res.ok || data.ok !== true) {
-      const errorMsg =
-        typeof data.error === 'string'
-          ? data.error
-          : `HTTP ${res.status} from scheduling function`;
-      logRoutineSync('Server scheduling skipped/failed:', errorMsg);
-      return {
-        ok: false,
-        scheduledIds: [],
-        cancelledCount: 0,
-        error: errorMsg,
-      };
-    }
 
     const scheduledIds = Array.isArray(data.scheduledIds)
       ? data.scheduledIds.filter((id): id is string => typeof id === 'string')
       : [];
     const cancelledCount =
       typeof data.cancelledCount === 'number' ? data.cancelledCount : 0;
+    const futureCount =
+      typeof data.futureCount === 'number' ? data.futureCount : undefined;
+
+    if (
+      !res.ok ||
+      data.ok !== true ||
+      (futureCount !== undefined && scheduledIds.length !== futureCount)
+    ) {
+      const errorMsg =
+        typeof data.error === 'string'
+          ? data.error
+          : `HTTP ${res.status} from scheduling function`;
+      console.error('[RoutineSync] OneSignal scheduling failed:', {
+        httpStatus: res.status,
+        error: errorMsg,
+        futureCount,
+        scheduledCount: scheduledIds.length,
+        oneSignalStatus: data.oneSignalStatus,
+        oneSignalResponse: data.oneSignalResponse,
+        failures: data.failures,
+      });
+      return {
+        ok: false,
+        status: res.status,
+        scheduledIds,
+        cancelledCount,
+        futureCount,
+        error: errorMsg,
+        oneSignalStatus:
+          typeof data.oneSignalStatus === 'number'
+            ? data.oneSignalStatus
+            : undefined,
+        oneSignalResponse: data.oneSignalResponse,
+        failures: data.failures,
+      };
+    }
 
     logRoutineSync('Server scheduling complete:', {
+      httpStatus: res.status,
       slotId: slotSlug,
+      routineType,
       cancelledCount,
       scheduledCount: scheduledIds.length,
+      futureCount,
     });
 
     return {
       ok: true,
+      status: res.status,
       scheduledIds,
       cancelledCount,
+      futureCount,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logRoutineSync('Server scheduling unavailable (offline or local dev):', msg);
+    console.error('[RoutineSync] Server scheduling unavailable:', msg);
     return {
       ok: false,
       scheduledIds: [],
@@ -575,9 +634,6 @@ export async function scheduleRoutineOnServer(params: {
   }
 }
 
-/**
- * Syncs Data Tags ONLY after verifying OneSignal initialized cleanly.
- */
 export function syncOneSignalTags(tags: Record<string, string>): void {
   if (!initializedInstance) {
     logInfo('Skipping tag sync (OneSignal not initialized yet).');
@@ -591,9 +647,6 @@ export function syncOneSignalTags(tags: Record<string, string>): void {
   }
 }
 
-/**
- * Play a gentle two-note chime offline using Web Audio API (no MP3 download).
- */
 export function playAlertChime(): void {
   try {
     const AudioCtx =
@@ -603,7 +656,7 @@ export function playAlertChime(): void {
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const notes = [523.25, 659.25]; // C5 -> E5 soft chime
+    const notes = [523.25, 659.25];
 
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();

@@ -1,13 +1,14 @@
 import { Check } from 'lucide-react';
 import {
   CATEGORY_META,
-  DAILY_GOALS,
+  DayGoalTargets,
   DayGoalTotals,
-  formatHoursDecimal,
+  formatDuration,
 } from '../data/schedule';
 
 interface DailyGoalsStripProps {
   totals: DayGoalTotals;
+  targets: DayGoalTargets;
 }
 
 interface GoalTile {
@@ -20,78 +21,71 @@ interface GoalTile {
   softBg: string;
   textColor: string;
   sublabel: string;
-  milestonePct?: number;
   spanClass?: string;
 }
 
-export function DailyGoalsStrip({ totals }: DailyGoalsStripProps) {
-  const prayerTotal = 6;
-  const prayerCount = totals.prayersDone + (totals.quranDone ? 1 : 0);
+export function DailyGoalsStrip({ totals, targets }: DailyGoalsStripProps) {
+  const neetTarget = targets.neetMins || 1;
+  const boardsTarget = targets.boardsMins || 1;
+  const serverTarget = targets.serverMins || 1;
+  const sleepTarget = targets.sleepMins || 1;
+  const prayersTarget = targets.prayersCount || 5;
 
   const items: GoalTile[] = [
     {
       label: 'NEET',
-      value: `${formatHoursDecimal(totals.neetMins)}h`,
-      target: '4h',
-      pct: (totals.neetMins / DAILY_GOALS.neetMins) * 100,
-      done: totals.neetMins >= DAILY_GOALS.neetMins,
+      value: formatDuration(totals.neetMins),
+      target: formatDuration(targets.neetMins),
+      pct: targets.neetMins > 0 ? (totals.neetMins / neetTarget) * 100 : 0,
+      done: targets.neetMins > 0 && totals.neetMins >= targets.neetMins,
       color: CATEGORY_META.neet.fill,
       softBg: CATEGORY_META.neet.softBg,
       textColor: CATEGORY_META.neet.text,
-      sublabel: totals.neetMins >= DAILY_GOALS.neetMins ? 'Done' : 'Self-study',
+      sublabel: 'Blocks 1, 2 & 6',
     },
     {
       label: 'Boards',
-      value: `${formatHoursDecimal(totals.boardsMins)}h`,
-      target: '4h',
-      pct: (totals.boardsMins / DAILY_GOALS.boardsMins) * 100,
-      done: totals.boardsMins >= DAILY_GOALS.boardsMins,
+      value: formatDuration(totals.boardsMins),
+      target: formatDuration(targets.boardsMins),
+      pct: targets.boardsMins > 0 ? (totals.boardsMins / boardsTarget) * 100 : 0,
+      done: targets.boardsMins > 0 && totals.boardsMins >= targets.boardsMins,
       color: CATEGORY_META.boards.fill,
       softBg: CATEGORY_META.boards.softBg,
       textColor: CATEGORY_META.boards.text,
-      sublabel: totals.boardsMins >= DAILY_GOALS.boardsMins ? 'Done' : '2 blocks',
+      sublabel: 'Blocks 3/4, 5 & 6',
     },
     {
-      label: 'Server',
-      value: `${formatHoursDecimal(totals.serverMins)}h`,
-      target: '3–4h',
-      pct: (totals.serverMins / DAILY_GOALS.serverMaxMins) * 100,
-      done: totals.serverMins >= DAILY_GOALS.serverMinMins,
+      label: 'Night Sync',
+      value: formatDuration(totals.serverMins),
+      target: formatDuration(targets.serverMins),
+      pct: targets.serverMins > 0 ? (totals.serverMins / serverTarget) * 100 : 0,
+      done: targets.serverMins > 0 && totals.serverMins >= targets.serverMins,
       color: CATEGORY_META.server.fill,
       softBg: CATEGORY_META.server.softBg,
       textColor: CATEGORY_META.server.text,
-      milestonePct: 75,
-      sublabel:
-        totals.serverMins >= DAILY_GOALS.serverMaxMins
-          ? '4h hit'
-          : totals.serverMins >= DAILY_GOALS.serverMinMins
-          ? '3h target hit'
-          : 'Min 3 hrs',
+      sublabel: totals.serverMins >= targets.serverMins && targets.serverMins > 0 ? 'Done' : '10:00 PM – 12:00 AM',
     },
     {
       label: 'Prayers',
-      value: `${totals.prayersDone}/5`,
-      target: totals.quranDone ? 'Quran ✓' : 'Quran',
-      pct: (prayerCount / prayerTotal) * 100,
-      done: prayerCount === prayerTotal,
+      value: `${totals.prayersDone}/${prayersTarget}`,
+      target: `${prayersTarget}`,
+      pct: (totals.prayersDone / prayersTarget) * 100,
+      done: totals.prayersDone >= prayersTarget,
       color: CATEGORY_META.prayer.fill,
       softBg: CATEGORY_META.prayer.softBg,
       textColor: CATEGORY_META.prayer.text,
-      sublabel:
-        prayerCount === prayerTotal
-          ? 'All done'
-          : `Quran ${totals.quranDone ? 'done' : 'pending'}`,
+      sublabel: totals.prayersDone >= prayersTarget ? 'All done' : 'Daily namaz',
     },
     {
-      label: 'Sleep',
-      value: `${formatHoursDecimal(totals.sleepMins)}h`,
-      target: '6h',
-      pct: (totals.sleepMins / DAILY_GOALS.sleepMins) * 100,
-      done: totals.sleepMins >= DAILY_GOALS.sleepMins,
+      label: 'Nap',
+      value: formatDuration(totals.sleepMins),
+      target: formatDuration(targets.sleepMins),
+      pct: targets.sleepMins > 0 ? (totals.sleepMins / sleepTarget) * 100 : 0,
+      done: targets.sleepMins > 0 && totals.sleepMins >= targets.sleepMins,
       color: CATEGORY_META.sleep.fill,
       softBg: CATEGORY_META.sleep.softBg,
       textColor: CATEGORY_META.sleep.text,
-      sublabel: totals.sleepMins >= DAILY_GOALS.sleepMins ? 'Done' : 'Rest',
+      sublabel: totals.sleepMins >= targets.sleepMins && targets.sleepMins > 0 ? 'Done' : 'Rest',
       spanClass: 'col-span-2 sm:col-span-2 lg:col-span-1',
     },
   ];
@@ -102,12 +96,11 @@ export function DailyGoalsStrip({ totals }: DailyGoalsStripProps) {
         <h2 className="font-display text-sm font-bold text-[var(--ink)]">
           Daily Goals
         </h2>
-        <span className="text-xs font-medium text-[var(--ink-muted)]">
-          5 targets tracked automatically
+        <span className="font-mono text-xs font-medium text-[var(--ink-muted)] tabular-nums">
+          Total study: {formatDuration(totals.totalStudyMins)} / {formatDuration(targets.totalStudyMins)}
         </span>
       </div>
 
-      {/* gap-px on tone-aware divider background guarantees crisp borders in Day, Sun, and Dim */}
       <div className="card-frame grid grid-cols-2 gap-[1px] overflow-hidden rounded-2xl bg-[var(--border-soft)] sm:grid-cols-3 lg:grid-cols-5">
         {items.map((item) => {
           const clamped = Math.min(100, Math.max(0, item.pct));
@@ -166,13 +159,6 @@ export function DailyGoalsStrip({ totals }: DailyGoalsStripProps) {
                     transform: `scaleX(${clamped / 100})`,
                   }}
                 />
-                {item.milestonePct !== undefined && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-0 bottom-0 w-[2px] bg-[var(--ink)]/60"
-                    style={{ left: `${item.milestonePct}%` }}
-                  />
-                )}
               </div>
 
               <span

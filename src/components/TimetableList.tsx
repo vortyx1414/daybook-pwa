@@ -10,6 +10,7 @@ import {
 import {
   CATEGORY_META,
   CategoryId,
+  EffectiveRoutineBlock,
   PRAYER_LABELS,
   PrayerItemId,
   RoutineBlock,
@@ -23,18 +24,18 @@ import { BlockAdjustmentLog } from '../lib/storage';
 
 interface TimetableListProps {
   activeCase: TuitionCaseMeta;
+  blocks: EffectiveRoutineBlock[];
   isCustomMode: boolean;
   routineSeconds: number;
   activeBlockId: string | null;
   nextBlockId: string | null;
   secondsLeftInActive: number;
-  completedBlockIds: string[];
   completedPrayers: PrayerItemId[];
   blockLogs: Record<string, BlockAdjustmentLog>;
   highlightedBlockId: string | null;
   onToggleBlock: (blockId: string) => void;
   onTogglePrayer: (prayer: PrayerItemId) => void;
-  onOpenAdjust: (block: RoutineBlock) => void;
+  onOpenAdjust: (block: EffectiveRoutineBlock) => void;
   onToggleMissed: (blockId: string) => void;
   onEditCustomBlock: (block: RoutineBlock) => void;
   onDeleteCustomBlock: (blockId: string) => void;
@@ -48,32 +49,20 @@ const CONFETTI_VECTORS = [
   { tx: '-18px', ty: '5px', color: '#8B5CF6' },
 ];
 
-const SECTION_LABELS: Record<
-  'morning' | 'day' | 'evening',
-  { title: string; subtitle: string }
-> = {
-  morning: {
-    title: 'Morning',
-    subtitle: 'Same every day',
-  },
-  day: {
-    title: 'Day & Tuition',
-    subtitle: 'Adjusted to selected slot',
-  },
-  evening: {
-    title: 'Evening & Sleep',
-    subtitle: 'Wind down for 6 hrs rest',
-  },
+const SECTION_LABELS: Record<'morning' | 'day' | 'evening', string> = {
+  morning: 'Morning',
+  day: 'Day & Tuition',
+  evening: 'Evening & Night',
 };
 
 export function TimetableList({
   activeCase,
+  blocks,
   isCustomMode,
   routineSeconds,
   activeBlockId,
   nextBlockId,
   secondsLeftInActive,
-  completedBlockIds,
   completedPrayers,
   blockLogs,
   highlightedBlockId,
@@ -87,19 +76,19 @@ export function TimetableList({
   const [burstBlockId, setBurstBlockId] = useState<string | null>(null);
 
   const grouped = {
-    morning: activeCase.blocks.filter((b) => b.section === 'morning'),
-    day: activeCase.blocks.filter((b) => b.section === 'day'),
-    evening: activeCase.blocks.filter((b) => b.section === 'evening'),
+    morning: blocks.filter((b) => b.section === 'morning'),
+    day: blocks.filter((b) => b.section === 'day'),
+    evening: blocks.filter((b) => b.section === 'evening'),
   };
 
-  function handleCheck(blockId: string, canToggle: boolean) {
-    if (!canToggle) return;
-    const willBeDone = !completedBlockIds.includes(blockId);
-    onToggleBlock(blockId);
+  function handleCheck(block: EffectiveRoutineBlock, canToggle: boolean) {
+    if (!canToggle || block.autoMissed) return;
+    const willBeDone = block.effectiveStatus !== 'done';
+    onToggleBlock(block.id);
     if (willBeDone) {
-      setBurstBlockId(blockId);
+      setBurstBlockId(block.id);
       window.setTimeout(() => {
-        setBurstBlockId((curr) => (curr === blockId ? null : curr));
+        setBurstBlockId((curr) => (curr === block.id ? null : curr));
       }, 540);
     }
   }
@@ -111,19 +100,17 @@ export function TimetableList({
           Today’s Schedule
         </h2>
         <span className="text-xs font-medium text-[var(--ink-muted)]">
-          Unlocks after each block’s time ends
+          {activeCase.name} · unlocks after each task ends
         </span>
       </div>
 
-      {/* Clean bordered timetable sheet with strong section and row dividers */}
       <div className="card-frame overflow-hidden rounded-2xl bg-[var(--surface)]">
         {(['morning', 'day', 'evening'] as const).map((sectionKey, secIdx) => {
           const rows = grouped[sectionKey];
           if (rows.length === 0) return null;
-          const info = SECTION_LABELS[sectionKey];
-          const sectionDone = rows.filter((r) =>
-            completedBlockIds.includes(r.id)
-          ).length;
+          const sectionTitle = SECTION_LABELS[sectionKey];
+          // Adjusted and Missed NEVER count as Done
+          const sectionDone = rows.filter((r) => r.effectiveStatus === 'done').length;
 
           return (
             <div
@@ -134,48 +121,38 @@ export function TimetableList({
                   : ''
               }
             >
-              {/* Section Heading Band */}
               <div className="flex items-center justify-between gap-3 border-b border-[var(--border-soft)] bg-[var(--paper-soft)] px-3.5 py-2.5 sm:px-5">
-                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h3 className="font-display text-sm font-bold text-[var(--ink)]">
-                    {info.title}
-                  </h3>
-                  <span className="text-xs font-medium text-[var(--ink-muted)]">
-                    {info.subtitle}
-                  </span>
-                </div>
+                <h3 className="font-display text-sm font-bold text-[var(--ink)]">
+                  {sectionTitle}
+                </h3>
                 <span className="font-mono text-xs font-semibold text-[var(--ink)] tabular-nums whitespace-nowrap shrink-0">
                   {sectionDone}/{rows.length}
                 </span>
               </div>
 
-              {/* Case A natural transition buffer row */}
-              {sectionKey === 'day' && !isCustomMode && activeCase.id === 'caseA' && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-done)] px-3.5 py-2 text-xs font-medium text-[var(--ink-muted)] sm:px-5">
-                  <span className="font-mono font-semibold text-[var(--ink)] tabular-nums">
-                    09:30 AM – 10:00 AM
-                  </span>
-                  <span>30m buffer before Tuition</span>
-                </div>
-              )}
-
-              {/* Rows */}
               <div className="divide-y divide-[var(--border-soft)]">
                 {rows.map((block) => {
                   const cat = CATEGORY_META[block.category as CategoryId];
                   const log = blockLogs[block.id];
-                  const isAdjusted = log?.status === 'adjusted';
-                  const isMissed = log?.status === 'missed';
-                  const isDone =
-                    !isAdjusted &&
-                    !isMissed &&
-                    (completedBlockIds.includes(block.id) ||
-                      log?.status === 'done');
-                  const timeStatus = getBlockTimeStatus(block, routineSeconds);
-                  const isUnlocked = timeStatus === 'completed_time';
-                  const canToggleBlock = isUnlocked || isDone;
-                  const isActive = activeBlockId === block.id;
-                  const isNext = nextBlockId === block.id && !isActive;
+                  const isDone = block.effectiveStatus === 'done';
+                  const isAdjusted = block.effectiveStatus === 'adjusted';
+                  const isMissed = block.effectiveStatus === 'missed';
+                  const isDualGoal =
+                    (block.goals.neetMins ?? 0) > 0 &&
+                    (block.goals.boardsMins ?? 0) > 0;
+                  const timeChanged =
+                    block.start !== block.plannedStart ||
+                    block.end !== block.plannedEnd;
+
+                  const timeStatus = block.autoMissed
+                    ? 'upcoming'
+                    : getBlockTimeStatus(block, routineSeconds);
+                  const isUnlocked =
+                    !block.autoMissed && timeStatus === 'completed_time';
+                  const canToggleBlock = !block.autoMissed && (isUnlocked || isDone);
+                  const isActive = !block.autoMissed && activeBlockId === block.id;
+                  const isNext =
+                    !block.autoMissed && nextBlockId === block.id && !isActive;
                   const isHighlighted = highlightedBlockId === block.id;
                   const showBurst = burstBlockId === block.id;
 
@@ -185,11 +162,11 @@ export function TimetableList({
                   const rowBg = isActive
                     ? cat.softBg
                     : isDone
-                      ? 'var(--surface-done)'
+                      ? '#F1FAF5'
                       : isAdjusted
                         ? '#FFF9EB'
                         : isMissed
-                          ? '#FFF4F6'
+                          ? '#FFF3F6'
                           : 'var(--surface)';
 
                   return (
@@ -203,12 +180,10 @@ export function TimetableList({
                             ? 'ring-2 ring-inset ring-[#232030]'
                             : ''
                       }`}
-                      style={{
-                        backgroundColor: rowBg,
-                      }}
+                      style={{ backgroundColor: rowBg }}
                     >
                       <div className="flex items-start gap-2.5 sm:items-center sm:gap-4">
-                        {/* Crisp 44px Checkbox / Lock Hitbox */}
+                        {/* Distinct Left Status Indicator / Checkbox */}
                         <div className="relative flex shrink-0 items-center justify-center">
                           <button
                             type="button"
@@ -217,16 +192,24 @@ export function TimetableList({
                             aria-disabled={!canToggleBlock}
                             disabled={!canToggleBlock}
                             title={
-                              canToggleBlock
-                                ? `Mark "${block.title}" as ${isDone ? 'incomplete' : 'complete'}`
-                                : `Locked until ${formatTime12(block.end)}`
+                              block.autoMissed
+                                ? `${block.title} was fully used up by an earlier adjustment`
+                                : isAdjusted
+                                  ? `${block.title} is Adjusted — tap to mark Done if unlocked`
+                                  : isMissed
+                                    ? `${block.title} is Missed`
+                                    : canToggleBlock
+                                      ? `Mark "${block.title}" as ${isDone ? 'incomplete' : 'complete'}`
+                                      : `Locked until ${formatTime12(block.end)}`
                             }
                             aria-label={
-                              canToggleBlock
-                                ? `Mark "${block.title}" as ${isDone ? 'incomplete' : 'complete'}`
-                                : `${block.title} is locked until ${formatTime12(block.end)}`
+                              block.autoMissed
+                                ? `${block.title} missed because time was used up`
+                                : canToggleBlock
+                                  ? `Mark "${block.title}" as ${isDone ? 'incomplete' : 'complete'}`
+                                  : `${block.title} is locked until ${formatTime12(block.end)}`
                             }
-                            onClick={() => handleCheck(block.id, canToggleBlock)}
+                            onClick={() => handleCheck(block, canToggleBlock)}
                             className={`flex h-11 w-11 items-center justify-center rounded-xl transition-transform focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] ${
                               canToggleBlock
                                 ? 'cursor-pointer active:scale-95'
@@ -235,13 +218,29 @@ export function TimetableList({
                           >
                             {isDone ? (
                               <span
-                                className={`flex h-6 w-6 items-center justify-center rounded-lg border-2 border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)] transition-colors ${
+                                className={`flex h-6 w-6 items-center justify-center rounded-lg border-2 border-[#047857] bg-[#047857] text-white transition-colors ${
                                   showBurst ? 'animate-check-pop' : ''
                                 }`}
                               >
                                 <Check
                                   className="h-3.5 w-3.5"
                                   strokeWidth={3}
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            ) : isAdjusted ? (
+                              <span className="flex h-6 w-6 items-center justify-center rounded-lg border-2 border-[#B45309] bg-[#D97706] text-white">
+                                <PencilLine
+                                  className="h-3.5 w-3.5"
+                                  strokeWidth={2.5}
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            ) : isMissed ? (
+                              <span className="flex h-6 w-6 items-center justify-center rounded-lg border-2 border-[#9F1239] bg-[#BE123C] text-white">
+                                <XCircle
+                                  className="h-3.5 w-3.5"
+                                  strokeWidth={2.5}
                                   aria-hidden="true"
                                 />
                               </span>
@@ -297,7 +296,7 @@ export function TimetableList({
                           )}
                         </div>
 
-                        {/* Content + Optional Prayer Checkboxes */}
+                        {/* Task Name & Updated Times (NO descriptions) */}
                         <div className="min-w-0 flex-1 pt-1.5 sm:flex sm:items-center sm:justify-between sm:gap-6 sm:pt-0">
                           <div className="min-w-0 flex-1">
                             <div
@@ -305,23 +304,43 @@ export function TimetableList({
                               style={{ color: rowMuted }}
                             >
                               <span
-                                className="font-mono font-semibold tabular-nums"
+                                className={`font-mono font-semibold tabular-nums ${
+                                  block.autoMissed ? 'line-through opacity-70' : ''
+                                }`}
                                 style={{ color: rowInk }}
                               >
-                                {formatTime12(block.start)} –{' '}
-                                {formatTime12(block.end)}
+                                {block.autoMissed
+                                  ? `${formatTime12(block.plannedStart)} – ${formatTime12(block.plannedEnd)}`
+                                  : `${formatTime12(block.start)} – ${formatTime12(block.end)}`}
                               </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                {formatDuration(block.durationMins)}
-                              </span>
+                              {!block.autoMissed && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">
+                                    {formatDuration(block.durationMins)}
+                                  </span>
+                                </>
+                              )}
+                              {!block.autoMissed && timeChanged && (
+                                <span className="font-mono text-[10px] font-semibold text-[#92400E] tabular-nums">
+                                  (was {formatTime12(block.plannedStart)}–{formatTime12(block.plannedEnd)})
+                                </span>
+                              )}
                               <span aria-hidden="true">·</span>
                               <span
                                 className="font-bold"
                                 style={{ color: cat.text }}
                               >
-                                {cat.label}
+                                {isDualGoal ? 'NEET + Boards' : cat.label}
                               </span>
+                              {block.autoMissed && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-bold text-[#9F1239]">
+                                    Missed · Used up
+                                  </span>
+                                </>
+                              )}
                               {isActive && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -330,7 +349,7 @@ export function TimetableList({
                                   </span>
                                 </>
                               )}
-                              {!isActive && timeStatus === 'upcoming' && (
+                              {!isActive && !block.autoMissed && timeStatus === 'upcoming' && (
                                 <>
                                   <span aria-hidden="true">·</span>
                                   <span>
@@ -353,16 +372,7 @@ export function TimetableList({
                               {block.title}
                             </h4>
 
-                            {block.note && (
-                              <p
-                                className="mt-0.5 text-xs font-medium"
-                                style={{ color: rowMuted }}
-                              >
-                                {block.note}
-                              </p>
-                            )}
-
-                            {/* Inline Adjusted Deviation Summary */}
+                            {/* Compact Adjustment Tag (only when user logged an adjustment) */}
                             {isAdjusted && log && (
                               <button
                                 type="button"
@@ -370,18 +380,11 @@ export function TimetableList({
                                 className="mt-1.5 flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border border-[#D97706]/45 bg-[#FFF1D4] px-2.5 py-1 text-left text-[11px] font-semibold text-[#92400E] cursor-pointer hover:border-[#D97706]"
                               >
                                 <span>
-                                  Actual:{' '}
+                                  Adjusted:{' '}
                                   <span className="font-mono tabular-nums">
-                                    {formatTime12(log.actualStart || block.start)}–
-                                    {formatTime12(log.actualEnd || block.end)}
+                                    {formatTime12(block.start)}–{formatTime12(block.end)}
                                   </span>
-                                  {log.actualTitle ? ` · ${log.actualTitle}` : ''}
                                 </span>
-                                {log.durationShiftMins ? (
-                                  <span className="font-mono font-bold tabular-nums">
-                                    ({log.durationShiftMins > 0 ? `+${formatDuration(log.durationShiftMins)}` : `−${formatDuration(Math.abs(log.durationShiftMins))}`})
-                                  </span>
-                                ) : null}
                                 {log.note && (
                                   <span className="font-medium text-[#7C3E00]">
                                     “{log.note}”
@@ -395,11 +398,13 @@ export function TimetableList({
                               <button
                                 type="button"
                                 disabled={!canToggleBlock}
-                                onClick={() => handleCheck(block.id, canToggleBlock)}
+                                onClick={() => handleCheck(block, canToggleBlock)}
                                 title={
-                                  canToggleBlock
-                                    ? `Mark "${block.title}" Done`
-                                    : `Unlocks at ${formatTime12(block.end)}`
+                                  block.autoMissed
+                                    ? 'Time used up by an earlier adjustment'
+                                    : canToggleBlock
+                                      ? `Mark "${block.title}" Done`
+                                      : `Unlocks at ${formatTime12(block.end)}`
                                 }
                                 aria-pressed={isDone}
                                 className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
@@ -416,12 +421,20 @@ export function TimetableList({
 
                               <button
                                 type="button"
+                                disabled={block.autoMissed}
                                 onClick={() => onOpenAdjust(block)}
                                 aria-pressed={isAdjusted}
-                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                                  isAdjusted
-                                    ? 'border-[#B45309] bg-[#D97706] text-white'
-                                    : 'border-[var(--border-strong)] bg-white text-[var(--ink)] hover:border-[#D97706] hover:text-[#92400E]'
+                                title={
+                                  block.autoMissed
+                                    ? 'Undo or shorten the earlier adjustment to restore this task'
+                                    : `Adjust "${block.title}"`
+                                }
+                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                                  block.autoMissed
+                                    ? 'border-[var(--border-soft)] bg-[var(--surface-locked)] text-[var(--ink-muted)] cursor-not-allowed'
+                                    : isAdjusted
+                                      ? 'border-[#B45309] bg-[#D97706] text-white cursor-pointer'
+                                      : 'border-[var(--border-strong)] bg-white text-[var(--ink)] cursor-pointer hover:border-[#D97706] hover:text-[#92400E]'
                                 }`}
                               >
                                 <PencilLine className="h-3 w-3" aria-hidden="true" />
@@ -430,16 +443,22 @@ export function TimetableList({
 
                               <button
                                 type="button"
+                                disabled={block.autoMissed}
                                 onClick={() => onToggleMissed(block.id)}
                                 aria-pressed={isMissed}
-                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                                title={
+                                  block.autoMissed
+                                    ? 'Automatically marked Missed because its time was used up'
+                                    : `Mark "${block.title}" Missed (moves no times)`
+                                }
+                                className={`inline-flex min-h-[28px] items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
                                   isMissed
-                                    ? 'border-[#9F1239] bg-[#BE123C] text-white'
-                                    : 'border-[var(--border-strong)] bg-white text-[var(--ink)] hover:border-[#BE123C] hover:text-[#9F1239]'
-                                }`}
+                                    ? 'border-[#9F1239] bg-[#BE123C] text-white cursor-pointer'
+                                    : 'border-[var(--border-strong)] bg-white text-[var(--ink)] cursor-pointer hover:border-[#BE123C] hover:text-[#9F1239]'
+                                } ${block.autoMissed ? 'cursor-not-allowed opacity-85' : ''}`}
                               >
                                 <XCircle className="h-3 w-3" aria-hidden="true" />
-                                <span>Missed</span>
+                                <span>{block.autoMissed ? 'Used up' : 'Missed'}</span>
                               </button>
 
                               {isCustomMode && (
@@ -467,14 +486,18 @@ export function TimetableList({
                             </div>
                           </div>
 
-                          {/* Touch-friendly individual prayer checkboxes */}
+                          {/* Individual Prayer Checkbox */}
                           {block.goals.prayers &&
-                            block.goals.prayers.length > 0 && (
+                            block.goals.prayers.length > 0 &&
+                            !block.autoMissed && (
                               <div className="mt-2.5 flex flex-wrap items-center gap-1.5 sm:mt-0 sm:shrink-0 sm:justify-end">
                                 {block.goals.prayers.map((prayerId) => {
                                   const pDone =
+                                    !isAdjusted &&
+                                    !isMissed &&
                                     completedPrayers.includes(prayerId);
-                                  const canTogglePrayer = isUnlocked || pDone;
+                                  const canTogglePrayer =
+                                    isUnlocked || pDone;
                                   return (
                                     <button
                                       key={prayerId}
@@ -495,8 +518,8 @@ export function TimetableList({
                                         pDone
                                           ? 'border-[#232030] bg-[#7C3AED] text-white cursor-pointer'
                                           : canTogglePrayer
-                                          ? 'border-[var(--border-key)] bg-white text-[#232030] cursor-pointer hover:border-[#232030]'
-                                          : 'border-[var(--border-strong)] bg-[var(--surface-locked)] text-[var(--ink-muted)] cursor-not-allowed'
+                                            ? 'border-[var(--border-key)] bg-white text-[#232030] cursor-pointer hover:border-[#232030]'
+                                            : 'border-[var(--border-strong)] bg-[var(--surface-locked)] text-[var(--ink-muted)] cursor-not-allowed'
                                       }`}
                                     >
                                       {pDone ? (

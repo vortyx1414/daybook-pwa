@@ -152,9 +152,12 @@ export function OfflineBanner() {
       aria-live="polite"
       className="border-b-[1.5px] border-[var(--ink)] bg-[#FFF1D4] text-[#232030]"
     >
-      <div className="safe-x mx-auto flex max-w-5xl items-center justify-center gap-2 py-2 text-xs font-semibold sm:px-6 lg:px-8">
+      <div className="safe-x mx-auto flex max-w-5xl items-center justify-center gap-2 px-4 py-2 text-center text-xs font-semibold leading-snug sm:px-6 lg:px-8">
         <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        <span>Offline mode — everything works and saves on this device</span>
+        <span>
+          You’re offline — showing cached data. Some features may not work until
+          you reconnect.
+        </span>
       </div>
     </div>
   );
